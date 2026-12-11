@@ -1,0 +1,205 @@
+#!/bin/bash
+# ==============================================================================
+# patch-bot-iklan-1.sh
+# Menambah perintah /iklan ke bot.py Telegram (menjalankan script "iklan"/cari,
+# lalu mengirim file Excel hasilnya ke Telegram).
+#
+# - Patch kecil: hanya menyisipkan satu blok baru + 2 baris menu. Fungsi lama
+#   (/run, /cleancache, /denah, notifikasi perangkat baru, dst.) tidak diubah.
+# - Aman dijalankan berulang (blok lama diganti, bukan ditumpuk).
+# - Backup otomatis; kalau hasil patch error sintaks, bot.py dikembalikan.
+#
+# Pakai:  sudo bash patch-bot-iklan-1.sh
+# Lokasi lain:  sudo BOT=/path/ke/bot.py bash patch-bot-iklan-1.sh
+# ==============================================================================
+set -e
+
+BOT="${BOT:-/root/armbian-bot/bot.py}"
+
+if [ "$EUID" -ne 0 ]; then
+  echo "[-] Jalankan sebagai root: sudo bash $0"
+  exit 1
+fi
+if [ ! -f "$BOT" ]; then
+  echo "[-] bot.py tidak ditemukan di $BOT"
+  echo "    Jalankan ulang dengan: sudo BOT=/lokasi/bot.py bash $0"
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[-] python3 tidak ditemukan."
+  exit 1
+fi
+
+BACKUP="$BOT.bak.$(date +%Y%m%d%H%M%S)"
+cp -a "$BOT" "$BACKUP"
+echo "[+] Backup: $BACKUP"
+
+BLOCK_FILE="$(mktemp /tmp/iklan_block.XXXXXX)"
+trap 'rm -f "$BLOCK_FILE"' EXIT
+
+cat > "$BLOCK_FILE" << 'IKLAN_BLOCK_EOF'
+# === IKLAN BEGIN (patch-bot-iklan-1) ===
+# /iklan <koordinat|wilayah> [radius]  -> menjalankan perintah 'cari' (script iklan),
+# lalu mengirim file Excel hasilnya ke Telegram. Script iklan tetap bisa dijalankan
+# mandiri lewat terminal; bot hanya memanggilnya (sama seperti denah).
+IKLAN_CMD = "cari"
+IKLAN_TIMEOUT = 7200
+IKLAN_FOLDER_EXCEL = ["/root", "/root/cari-properti", "/root/iklan"]
+iklan_lock = threading.Lock()
+
+IKLAN_BANTUAN = (
+    "Format Iklan:\n"
+    "/iklan 6°17'30.9\"S 106°47'54.8\"E 1000\n"
+    "/iklan Depok Sawangan\n\n"
+    "Semua argumen diteruskan apa adanya ke perintah '" + IKLAN_CMD + "'."
+)
+
+def iklan_cari_excel(out, mulai):
+    """Cari file .xlsx hasil: dari path di output script, lalu dari folder yang baru berubah."""
+    ditemukan = []
+    for p in re.findall(r"(/[^\s'\"]+\.xlsx)", out):
+        if os.path.isfile(p) and p not in ditemukan:
+            ditemukan.append(p)
+    for d in IKLAN_FOLDER_EXCEL:
+        try:
+            for nama in os.listdir(d):
+                if not nama.lower().endswith(".xlsx") or nama.startswith("~$"):
+                    continue
+                p = os.path.join(d, nama)
+                if os.path.isfile(p) and os.path.getmtime(p) >= mulai - 5 and p not in ditemukan:
+                    ditemukan.append(p)
+        except OSError:
+            pass
+    return ditemukan[:5]
+
+def iklan_worker(chat_id, args):
+    mulai = time.time()
+    try:
+        prog = shutil.which(IKLAN_CMD) or ("/usr/local/bin/" + IKLAN_CMD)
+        cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [prog] + args
+        try:
+            hasil = subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=IKLAN_TIMEOUT, stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            bot.send_message(chat_id, f"❌ Pencarian melebihi batas waktu ({IKLAN_TIMEOUT // 3600} jam) dan dihentikan.")
+            return
+
+        out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (hasil.stdout or "") + (hasil.stderr or ""))
+        files = iklan_cari_excel(out, mulai)
+
+        if hasil.returncode != 0 and not files:
+            ekor = out.strip()[-3500:] or "(tidak ada output)"
+            bot.send_message(chat_id, f"❌ Iklan gagal (exit {hasil.returncode}):\n{ekor}")
+            return
+
+        ringkas = out.strip()[-1500:] or "(tidak ada output)"
+        bot.send_message(chat_id, "✅ Pencarian selesai.\n\n" + ringkas)
+
+        if not files:
+            bot.send_message(chat_id, "⚠️ File Excel tidak ditemukan untuk dikirim ke sini. "
+                                      "Mungkin hasilnya hanya disimpan ke 192.168.18.2 (IDM).")
+            return
+        for p in files:
+            with open(p, "rb") as f:
+                bot.send_document(chat_id, f, caption=os.path.basename(p)[:200], timeout=300)
+    except Exception as e:
+        try:
+            bot.send_message(chat_id, f"❌ Terjadi kesalahan: {e}")
+        except Exception:
+            pass
+    finally:
+        iklan_lock.release()
+
+@bot.message_handler(commands=["iklan", "Iklan"])
+def cmd_iklan(message):
+    if str(message.chat.id) != MY_CHAT_ID:
+        bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
+        return
+    rest = re.sub(r"^/iklan(?:@\w+)?", "", message.text or "", flags=re.I).strip()
+    rest = denah_normalisasi(rest)
+    if not rest:
+        bot.reply_to(message, IKLAN_BANTUAN)
+        return
+    if denah_lock.locked():
+        bot.reply_to(message, "⏳ Denah sedang berjalan. Tunggu selesai dulu (STB hanya 1 GB RAM).")
+        return
+    if not iklan_lock.acquire(blocking=False):
+        bot.reply_to(message, "⏳ Pencarian iklan sebelumnya masih berjalan. Tunggu sampai selesai.")
+        return
+    args = rest.split()
+    bot.reply_to(message, f"🔎 Iklan diproses: {rest}\n"
+                          "Bisa lama (tergantung luas area). Hasil Excel dikirim otomatis ke sini.")
+    threading.Thread(target=iklan_worker, args=(message.chat.id, args), daemon=True).start()
+# === IKLAN END ===
+
+IKLAN_BLOCK_EOF
+
+python3 - "$BOT" "$BLOCK_FILE" << 'PATCH_PY_EOF'
+import re
+import sys
+
+bot_path, block_path = sys.argv[1], sys.argv[2]
+src = open(bot_path, encoding="utf-8").read()
+block = open(block_path, encoding="utf-8").read()
+
+# 1) buang blok lama (jika patch dijalankan ulang)
+src = re.sub(r"# === IKLAN BEGIN.*?# === IKLAN END ===\n*", "", src, flags=re.S)
+
+# 2) sisipkan blok sebelum handler /start
+marker = '@bot.message_handler(commands=["start", "Start", "help", "Help"])'
+if marker not in src:
+    sys.exit("Penanda handler /start tidak ditemukan; bot.py tidak diubah.")
+src = src.replace(marker, block + marker, 1)
+
+# 3) daftar perintah di menu Telegram
+if 'BotCommand("iklan"' not in src:
+    lama = 'telebot.types.BotCommand("denah", "Diagram radar lokasi strategis"),'
+    if lama in src:
+        src = src.replace(
+            lama,
+            lama + '\n        telebot.types.BotCommand("iklan", "Cari papan jual/sewa, hasil Excel"),',
+            1,
+        )
+
+# 4) baris bantuan di /start
+if "/iklan" not in src.split("def send_welcome", 1)[-1].split("@bot.message_handler", 1)[0]:
+    lama = r'"➡️ /run sudo denah koordinat radius - Sama dengan /denah"'
+    if lama in src:
+        src = src.replace(
+            lama,
+            r'"➡️ /run sudo denah koordinat radius - Sama dengan /denah\n"'
+            + '\n        '
+            + r'"➡️ /iklan koordinat radius - Cari papan jual/sewa (hasil Excel)"',
+            1,
+        )
+
+open(bot_path, "w", encoding="utf-8").write(src)
+print("[+] bot.py berhasil disisipi perintah /iklan")
+PATCH_PY_EOF
+
+if ! python3 -m py_compile "$BOT"; then
+  echo "[-] Hasil patch error sintaks. Mengembalikan bot.py dari backup..."
+  cp -a "$BACKUP" "$BOT"
+  exit 1
+fi
+rm -rf "$(dirname "$BOT")/__pycache__/$(basename "$BOT" .py)".*.pyc 2>/dev/null || true
+
+# Restart service bot (jika ditemukan)
+SVC="$(grep -lE "armbian-bot|bot\.py" /etc/systemd/system/*.service 2>/dev/null | head -1 || true)"
+if [ -n "$SVC" ]; then
+  SVC_NAME="$(basename "$SVC")"
+  systemctl restart "$SVC_NAME"
+  echo "[+] Service $SVC_NAME di-restart."
+else
+  echo "[!] Service bot tidak terdeteksi. Restart bot manual (misalnya: systemctl restart <nama-service-bot>)."
+fi
+
+echo "--------------------------------------------------"
+echo "[+] SELESAI. Coba di Telegram:"
+echo "    /iklan 6°17'30.9\"S 106°47'54.8\"E 1000"
+echo "    Backup: $BACKUP"
+echo "    Kalau perintah di STB bukan 'cari', ubah IKLAN_CMD di $BOT lalu restart bot."
+echo "--------------------------------------------------"
