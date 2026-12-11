@@ -1,0 +1,159 @@
+#!/bin/bash
+# ==============================================================================
+# patch-bot-iklan-2.sh
+# Sync file ke server lewat SSH (tanpa Samba):
+#   1. Memasang perintah  sync-ke-server <file...>  -> kirim ke
+#      192.168.18.2:/mnt/External/Downloads/IDM (rsync, atau scp bila rsync tidak ada)
+#   2. Membuat /iklan di bot.py otomatis menyimpan Excel hasilnya ke folder itu
+#      dan melaporkan berhasil/gagalnya ke Telegram.
+#
+# Syarat: patch-bot-iklan-1.sh sudah dijalankan, SSH key ke server sudah OK.
+# Pakai : sudo bash patch-bot-iklan-2.sh
+# Aman dijalankan berulang. Backup bot.py otomatis, rollback jika error sintaks.
+# ==============================================================================
+set -e
+
+BOT="${BOT:-/root/armbian-bot/bot.py}"
+
+if [ "$EUID" -ne 0 ]; then
+  echo "[-] Jalankan sebagai root: sudo bash $0"
+  exit 1
+fi
+if [ ! -f "$BOT" ]; then
+  echo "[-] bot.py tidak ditemukan di $BOT (pakai: sudo BOT=/lokasi/bot.py bash $0)"
+  exit 1
+fi
+if ! grep -q "# === IKLAN BEGIN" "$BOT"; then
+  echo "[-] Perintah /iklan belum terpasang. Jalankan dulu: sudo bash patch-bot-iklan-1.sh"
+  exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Perintah sync-ke-server
+# ------------------------------------------------------------------------------
+cat > /usr/local/bin/sync-ke-server << 'SYNC_EOF'
+#!/bin/bash
+# sync-ke-server <file1> [file2 ...]
+# Kirim file ke server lewat SSH. Ubah tujuan lewat variabel:
+#   SYNC_SERVER=root@192.168.18.2  SYNC_TUJUAN=/mnt/External/Downloads/IDM
+SERVER="${SYNC_SERVER:-root@192.168.18.2}"
+TUJUAN="${SYNC_TUJUAN:-/mnt/External/Downloads/IDM}"
+INDUK="$(dirname "$TUJUAN")"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
+
+if [ "$#" -lt 1 ]; then
+  echo "Pemakaian: sync-ke-server file1 [file2 ...]"
+  exit 2
+fi
+
+# Folder induk harus sudah ada (kalau tidak, disk eksternal server kemungkinan belum
+# ter-mount, dan kita tidak mau diam-diam membuat folder di disk sistem server).
+if ! ssh "${SSH_OPTS[@]}" "$SERVER" "test -d '$INDUK' && mkdir -p '$TUJUAN' && test -w '$TUJUAN'" 2>/tmp/sync-ke-server.err; then
+  echo "Gagal: tidak bisa menulis ke $SERVER:$TUJUAN"
+  echo "Cek: SSH key masih valid, dan disk eksternal di server sudah ter-mount."
+  tail -n 3 /tmp/sync-ke-server.err 2>/dev/null
+  exit 1
+fi
+
+PAKAI_RSYNC=0
+if command -v rsync >/dev/null 2>&1 && ssh "${SSH_OPTS[@]}" "$SERVER" "command -v rsync" >/dev/null 2>&1; then
+  PAKAI_RSYNC=1
+fi
+
+GAGAL=0
+for f in "$@"; do
+  if [ ! -f "$f" ]; then
+    echo "Dilewati (file tidak ada): $f"
+    continue
+  fi
+  if [ "$PAKAI_RSYNC" -eq 1 ]; then
+    rsync -t -e "ssh ${SSH_OPTS[*]}" "$f" "$SERVER:$TUJUAN/"
+  else
+    scp "${SSH_OPTS[@]}" -q "$f" "$SERVER:$TUJUAN/"
+  fi
+  if [ "$?" -eq 0 ]; then
+    echo "Terkirim: $(basename "$f")"
+  else
+    echo "Gagal kirim: $(basename "$f")"
+    GAGAL=1
+  fi
+done
+exit "$GAGAL"
+SYNC_EOF
+chmod +x /usr/local/bin/sync-ke-server
+echo "[+] Perintah sync-ke-server terpasang."
+
+# ------------------------------------------------------------------------------
+# 2. Sambungkan /iklan di bot.py
+# ------------------------------------------------------------------------------
+BACKUP="$BOT.bak.$(date +%Y%m%d%H%M%S)"
+cp -a "$BOT" "$BACKUP"
+echo "[+] Backup: $BACKUP"
+
+python3 - "$BOT" << 'PATCH_PY_EOF'
+import sys
+
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+
+if "def iklan_sync_server(" in src:
+    print("[=] bot.py sudah memiliki sync server, dilewati.")
+    sys.exit(0)
+
+fungsi = '''def iklan_sync_server(files):
+    """Simpan file ke server (IDM) lewat SSH. Return (berhasil, pesan)."""
+    try:
+        h = subprocess.run(
+            ["/usr/local/bin/sync-ke-server"] + list(files),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=300, stdin=subprocess.DEVNULL,
+        )
+        pesan = ((h.stdout or "") + (h.stderr or "")).strip()[-800:]
+        return h.returncode == 0, pesan
+    except Exception as e:
+        return False, str(e)
+
+'''
+
+tanda_fungsi = "def iklan_worker(chat_id, args):"
+if tanda_fungsi not in src:
+    sys.exit("Penanda iklan_worker tidak ditemukan; bot.py tidak diubah.")
+src = src.replace(tanda_fungsi, fungsi + tanda_fungsi, 1)
+
+baris_kirim = '                bot.send_document(chat_id, f, caption=os.path.basename(p)[:200], timeout=300)\n'
+if src.count(baris_kirim) != 1:
+    sys.exit("Penanda pengiriman Excel tidak ditemukan; bot.py tidak diubah.")
+tambahan = (
+    '        ok, pesan_sync = iklan_sync_server(files)\n'
+    '        if ok:\n'
+    '            bot.send_message(chat_id, "📁 Tersimpan di 192.168.18.2 /mnt/External/Downloads/IDM")\n'
+    '        else:\n'
+    '            bot.send_message(chat_id, "⚠️ Sync ke server gagal:\\n" + pesan_sync)\n'
+)
+src = src.replace(baris_kirim, baris_kirim + tambahan, 1)
+
+open(path, "w", encoding="utf-8").write(src)
+print("[+] bot.py: /iklan kini menyimpan Excel ke server.")
+PATCH_PY_EOF
+
+if ! python3 -m py_compile "$BOT"; then
+  echo "[-] Hasil patch error sintaks. Mengembalikan bot.py dari backup..."
+  cp -a "$BACKUP" "$BOT"
+  exit 1
+fi
+rm -rf "$(dirname "$BOT")/__pycache__/$(basename "$BOT" .py)".*.pyc 2>/dev/null || true
+
+SVC="$(grep -lE "armbian-bot|bot\.py" /etc/systemd/system/*.service 2>/dev/null | head -1 || true)"
+if [ -n "$SVC" ]; then
+  systemctl restart "$(basename "$SVC")"
+  echo "[+] Service $(basename "$SVC") di-restart."
+else
+  echo "[!] Service bot tidak terdeteksi. Restart bot manual."
+fi
+
+echo "--------------------------------------------------"
+echo "[+] SELESAI. Tes cepat:"
+echo "    echo tes > /tmp/tes.txt && sync-ke-server /tmp/tes.txt"
+echo "    (lalu cek file tes.txt di 192.168.18.2 /mnt/External/Downloads/IDM)"
+echo "    Backup: $BACKUP"
+echo "--------------------------------------------------"
