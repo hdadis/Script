@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# patch-token-1.sh
+# Satu gudang token untuk semua installer: /root/api_keys.py (dibuat installer Denah).
+#  1. Mengisi/mengubah: key Gemini (sampai 6), token bot Telegram, chat ID Telegram
+#  2. Menambal di tempat (bukan install ulang) skrip yang masih punya token sendiri:
+#       - /root/armbian-bot/bot.py         (Telegram)
+#       - analisis_excel.py                (AI - Gemini, tadinya GEMINI_KEY_1..6 / "Hayook di isi")
+#       - /opt/cari-papan/cari_papan.py    (iklan / Mapping, hanya sebagai cadangan jika GEMINI_KEYS kosong)
+# Aman dijalankan ulang. Jalankan SETELAH installer Denah, Telegram, AI - Gemini, Mapping.
+set -uo pipefail
+
+KEYS="/root/api_keys.py"
+STAMP="$(date +%Y%m%d%H%M%S)"
+
+[ "$(id -u)" -eq 0 ] || { echo "Jalankan sebagai root: sudo bash $0"; exit 1; }
+[ -f "$KEYS" ] || { echo "$KEYS belum ada. Jalankan installer Denah dulu (dia yang membuat gudang ini)."; exit 1; }
+
+TTY=/dev/tty; (exec < /dev/tty) 2>/dev/null || TTY=/dev/stdin
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+
+tanya()  { local v=""; read -r -p "$1" v < "$TTY" || true; printf '%s' "$v" | tr -d '[:space:]'; }
+rahasia(){ local v=""; read -r -s -p "$1" v < "$TTY" || true; echo >&2; printf '%s' "$v" | tr -d '[:space:]'; }
+
+echo "=== Isi gudang token ($KEYS) ==="
+echo "Enter kosong = pertahankan yang sudah tersimpan."
+echo
+echo "Key Gemini (sampai 6). Jika diisi, menggantikan seluruh daftar lama."
+G=""
+for i in 1 2 3 4 5 6; do
+  k="$(rahasia "  Gemini key #$i (Enter = selesai): ")"
+  [ -z "$k" ] && break
+  G="${G:+$G,}$k"
+done
+TG_TOKEN="$(rahasia "Token bot Telegram (Enter = tetap): ")"
+TG_CHAT="$(tanya "Chat ID Telegram (Enter = tetap): ")"
+
+cp -a "$KEYS" "$KEYS.bak.$STAMP"
+NEW_GEMINI="$G" NEW_TG_TOKEN="$TG_TOKEN" NEW_TG_CHAT="$TG_CHAT" python3 - "$KEYS" <<'PY' || { echo "Gagal mengubah $KEYS, dikembalikan."; cp -a "$KEYS.bak.$STAMP" "$KEYS"; exit 1; }
+import os, re, sys, json
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+g = [k for k in os.environ.get("NEW_GEMINI", "").split(",") if k]
+if g:
+    blok = "GEMINI_KEYS = [\n" + "".join("    %s,\n" % json.dumps(k) for k in g) + "]"
+    s, n = re.subn(r"^GEMINI_KEYS\s*=\s*\[.*?^\]", lambda m: blok, s, count=1, flags=re.S | re.M)
+    if n != 1:
+        sys.exit("Blok GEMINI_KEYS tidak ditemukan")
+for nama, env in (("telegram_token", "NEW_TG_TOKEN"), ("telegram_chat_id", "NEW_TG_CHAT")):
+    v = os.environ.get(env, "")
+    if v:
+        s, n = re.subn(r'("%s"\s*:\s*)"[^"]*"' % nama, lambda m: m.group(1) + json.dumps(v), s, count=1)
+        if n != 1:
+            sys.exit("Entri %s tidak ditemukan" % nama)
+open(p, "w", encoding="utf-8").write(s)
+PY
+chmod 600 "$KEYS"
+echo
+python3 "$KEYS"
+echo
+
+# ---------- potongan Python untuk tiap target ----------
+cat > "$T/bot.py" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+s, n1 = re.subn(r'^BOT_TOKEN\s*=.*$',
+    'import sys\nsys.path.insert(0, "/root")\nimport api_keys\nBOT_TOKEN = api_keys.get_key("telegram_token")',
+    s, count=1, flags=re.M)
+s, n2 = re.subn(r'^MY_CHAT_ID\s*=.*$',
+    'MY_CHAT_ID = api_keys.get_key("telegram_chat_id", wajib=False)',
+    s, count=1, flags=re.M)
+if n1 != 1 or n2 != 1:
+    sys.exit(1)
+open(p, "w", encoding="utf-8").write(s)
+PY
+
+cat > "$T/analisis.py" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+a = s.find("DAFTAR_API_KEYS = [")
+m = re.search(r'DAFTAR_API_KEYS = \[k for k in DAFTAR_API_KEYS if [^\n]*\n', s)
+if a < 0 or not m or m.end() < a:
+    sys.exit(1)
+baru = 'sys.path.insert(0, "/root")\nimport api_keys\nDAFTAR_API_KEYS = api_keys.get_gemini_keys()\n'
+open(p, "w", encoding="utf-8").write(s[:a] + baru + s[m.end():])
+PY
+
+cat > "$T/papan.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+tanda = "    return c\n\n\ndef set_conf("
+if s.count(tanda) != 1:
+    sys.exit(1)
+sisip = ('    if not c.get("GEMINI_KEYS"):\n'
+         '        try:\n'
+         '            sys.path.insert(0, "/root")\n'
+         '            import api_keys\n'
+         '            c["GEMINI_KEYS"] = ",".join(api_keys.get_gemini_keys())\n'
+         '        except Exception:\n'
+         '            pass\n')
+open(p, "w", encoding="utf-8").write(s.replace(tanda, sisip + tanda, 1))
+PY
+
+terapkan() {  # terapkan FILE SKRIP.py
+  local f="$1" py="$2"
+  if grep -q 'api_keys' "$f"; then echo "  = $f sudah memakai api_keys (dilewati)"; return 2; fi
+  cp -a "$f" "$f.bak.$STAMP"
+  if python3 "$py" "$f" && python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$f"; then
+    echo "  + $f ditambal"; return 0
+  fi
+  cp -a "$f.bak.$STAMP" "$f"; echo "  ! $f gagal ditambal, dikembalikan dari cadangan"; return 1
+}
+
+echo "=== Tambal skrip yang sudah terpasang ==="
+
+BOT="/root/armbian-bot/bot.py"
+if [ -f "$BOT" ]; then
+  terapkan "$BOT" "$T/bot.py"; r=$?
+  if [ "$r" -eq 0 ] || { [ "$r" -eq 2 ] && [ -n "$TG_TOKEN$TG_CHAT" ]; }; then
+    systemctl restart armbianbot.service 2>/dev/null && echo "  > armbianbot.service di-restart"
+  fi
+else echo "  - $BOT belum ada (installer Telegram belum dijalankan)"; fi
+
+ADA=0
+while IFS= read -r f; do
+  ADA=1; terapkan "$f" "$T/analisis.py"
+done < <(find /root /home /opt -maxdepth 4 -name analisis_excel.py 2>/dev/null)
+[ "$ADA" -eq 0 ] && echo "  - analisis_excel.py tidak ditemukan (installer AI - Gemini belum dijalankan)"
+
+PAPAN="/opt/cari-papan/cari_papan.py"
+if [ -f "$PAPAN" ]; then terapkan "$PAPAN" "$T/papan.py"
+else echo "  - $PAPAN belum ada (installer Mapping belum dijalankan)"; fi
+
+echo
+echo "Selesai. Ubah token cukup di satu tempat: nano $KEYS  (atau jalankan ulang skrip ini)."
+echo "Cadangan: $KEYS.bak.$STAMP dan *.bak.$STAMP di tiap file yang ditambal."
