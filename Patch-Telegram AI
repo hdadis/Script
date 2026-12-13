@@ -1,0 +1,517 @@
+#!/bin/bash
+# ==============================================================================
+# patch-telegram-1.sh : SATU patch untuk bot Telegram (/root/armbian-bot/bot.py)
+# Menggantikan 4 langkah terpisah di menu AI:
+#   - Patch  Telegram Mapping   (/iklan)            -> sudah termasuk (versi terbaru, patch-3)
+#   - speedtest di telegram     (/speedtest)
+#   - ssh-copy-id root@192.168.18.2
+#   - Sync to Server            (patch-bot-iklan-3)  -> sudah termasuk
+# ditambah:
+#   - nama perintah /status, /devices, /clean (alias lama tetap jalan; /clean all diperbaiki)
+#   - /clean tidak lagi menimpa /root/cleanup.sh (dipasang installer REFRESH)
+# Aman dijalankan berulang (blok lama diganti, bukan ditumpuk). Backup otomatis,
+# rollback jika sintaks error atau bot tidak aktif setelah restart.
+# Pakai:  sudo bash patch-telegram-1.sh
+#   Opsi: BOT=/lokasi/bot.py  SERVER=root@192.168.18.2  sudo -E bash patch-telegram-1.sh
+# ==============================================================================
+BOT="${BOT:-/root/armbian-bot/bot.py}"
+SERVER="${SERVER:-root@192.168.18.2}"
+
+if [ "$EUID" -ne 0 ]; then echo "[-] Jalankan sebagai root: sudo bash $0"; exit 1; fi
+if [ ! -f "$BOT" ]; then echo "[-] bot.py tidak ditemukan di $BOT. Pasang dulu installer Telegram."; exit 1; fi
+if ! command -v python3 >/dev/null 2>&1; then echo "[-] python3 tidak ditemukan."; exit 1; fi
+if ! grep -q "MY_CHAT_ID" "$BOT"; then echo "[-] bot.py tidak memakai MY_CHAT_ID, patch dibatalkan."; exit 1; fi
+
+BACKUP="$BOT.bak.$(date +%Y%m%d%H%M%S)"
+cp -a "$BOT" "$BACKUP"
+echo "[+] Backup: $BACKUP"
+
+TMP="$(mktemp -d /tmp/patch-telegram.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+cat > "$TMP/speedtest.blk" << 'SPEEDTEST_BLOCK_EOF'
+# === SPEEDTEST-PATCH-1 BEGIN ===
+# Speedtest via Telegram: /speedtest  atau  /run speedtest  (memanggil CLI Ookla 'speedtest').
+# Speedtest tetap bisa dijalankan mandiri lewat terminal; bot hanya memanggilnya.
+import json as _sp_json
+
+SPEEDTEST_TIMEOUT = 180
+speedtest_lock = threading.Lock()
+
+def speedtest_dari_run(teks):
+    t = (teks or "").strip()
+    return re.match(r"^/run(?:@\w+)?\s+(?:sudo\s+)?speedtest\s*$", t, re.I) is not None
+
+def speedtest_format(d):
+    dl = d.get("download", {}).get("bandwidth", 0) * 8 / 1e6
+    ul = d.get("upload", {}).get("bandwidth", 0) * 8 / 1e6
+    ping = d.get("ping", {})
+    srv = d.get("server", {})
+    baris = [
+        "🚀 Hasil Speedtest",
+        "",
+        f"⬇️ Download : {dl:.2f} Mbps",
+        f"⬆️ Upload   : {ul:.2f} Mbps",
+        f"📡 Ping     : {ping.get('latency', 0):.1f} ms (jitter {ping.get('jitter', 0):.1f} ms)",
+    ]
+    if "packetLoss" in d:
+        baris.append(f"📉 Packet loss : {d['packetLoss']:.1f}%")
+    baris.append(f"🏢 ISP      : {d.get('isp', '-')}")
+    baris.append(f"🖥️ Server   : {srv.get('name', '-')} - {srv.get('location', '-')}")
+    ip_ext = d.get("interface", {}).get("externalIp")
+    if ip_ext:
+        baris.append(f"🌐 IP publik : {ip_ext}")
+    url = d.get("result", {}).get("url")
+    if url:
+        baris.append(f"🔗 {url}")
+    return "\n".join(baris)
+
+def speedtest_worker(chat_id):
+    try:
+        cmd = [] if os.geteuid() == 0 else ["sudo"]
+        cmd += ["speedtest", "--accept-license", "--accept-gdpr", "-f", "json"]
+        try:
+            hasil = subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=SPEEDTEST_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            bot.send_message(chat_id, f"❌ Speedtest melebihi batas waktu ({SPEEDTEST_TIMEOUT // 60} menit) dan dihentikan.")
+            return
+
+        data = None
+        for baris in reversed((hasil.stdout or "").splitlines()):
+            baris = baris.strip()
+            if baris.startswith("{"):
+                try:
+                    kandidat = _sp_json.loads(baris)
+                except ValueError:
+                    continue
+                if kandidat.get("type") == "result":
+                    data = kandidat
+                    break
+
+        if hasil.returncode == 0 and data:
+            bot.send_message(chat_id, speedtest_format(data))
+        else:
+            out = ((hasil.stdout or "") + (hasil.stderr or "")).strip()[-3500:] or "(tidak ada output)"
+            bot.send_message(chat_id, f"❌ Speedtest gagal (exit {hasil.returncode}):\n{out}")
+    except Exception as e:
+        try:
+            bot.send_message(chat_id, f"❌ Terjadi kesalahan: {e}")
+        except Exception:
+            pass
+    finally:
+        speedtest_lock.release()
+
+def speedtest_mulai(message):
+    if str(message.chat.id) != str(MY_CHAT_ID):
+        bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
+        return
+    if not shutil.which("speedtest"):
+        bot.reply_to(message, "❌ Perintah 'speedtest' belum terpasang di STB. Jalankan dulu installer Speedtest.")
+        return
+    if not speedtest_lock.acquire(blocking=False):
+        bot.reply_to(message, "⏳ Speedtest sebelumnya masih berjalan. Tunggu sampai selesai.")
+        return
+    bot.reply_to(message, "🚀 Speedtest berjalan, biasanya 30–60 detik. Hasil dikirim otomatis ke sini.")
+    threading.Thread(target=speedtest_worker, args=(message.chat.id,), daemon=True).start()
+
+# Didaftarkan SEBELUM handler /run biasa, sehingga hanya '/run speedtest' yang dicegat;
+# semua perintah /run lainnya tetap berjalan normal.
+@bot.message_handler(commands=["run", "Run"], func=lambda m: speedtest_dari_run(m.text))
+def run_speedtest(message):
+    speedtest_mulai(message)
+
+@bot.message_handler(commands=["speedtest", "Speedtest"])
+def cmd_speedtest(message):
+    speedtest_mulai(message)
+# === SPEEDTEST-PATCH-1 END ===
+
+SPEEDTEST_BLOCK_EOF
+
+cat > "$TMP/iklan.blk" << 'IKLAN_BLOCK_EOF'
+# === IKLAN BEGIN (patch-bot-iklan-3) ===
+# /iklan <koordinat|wilayah> [radius] -> menjalankan perintah 'cari' (script iklan).
+# 'cari' berjalan di latar belakang, jadi bot menunggu file Excel baru muncul di
+# folder IDM server (via SSH), lalu mengirimnya ke Telegram.
+import shlex
+
+IKLAN_CMD = "cari"
+IKLAN_CMD_HENTI = ["iklan", "henti"]
+IKLAN_TIMEOUT = 900                      # detik, menunggu perintah 'cari' kembali
+IKLAN_SERVER = "root@192.168.18.2"
+IKLAN_TUJUAN = "/mnt/External/Downloads/IDM"
+IKLAN_TUNGGU_MAKS = 4 * 3600             # batas menunggu hasil (detik)
+IKLAN_JEDA = 30                          # cek server tiap 30 detik
+IKLAN_STABIL = 45                        # file dianggap selesai jika tidak berubah 45 detik
+IKLAN_PROSES = ""                        # opsional: pola nama proses pencarian (pgrep -f)
+IKLAN_FOLDER_EXCEL = ["/root", "/root/cari-properti", "/root/iklan"]
+IKLAN_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+             "-o", "StrictHostKeyChecking=accept-new", IKLAN_SERVER]
+iklan_lock = threading.Lock()
+iklan_batal = threading.Event()
+
+IKLAN_BANTUAN = (
+    "Format Iklan:\n"
+    "/iklan 6°17'30.9\"S 106°47'54.8\"E 1000\n"
+    "/iklan Depok Sawangan\n"
+    "/iklan batal  (berhenti menunggu hasil)\n"
+    "/iklan henti  (hentikan pencarian di STB)\n\n"
+    "Semua argumen diteruskan apa adanya ke perintah '" + IKLAN_CMD + "'."
+)
+
+def iklan_ssh(perintah, timeout=30):
+    try:
+        h = subprocess.run(
+            IKLAN_SSH + [perintah], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
+        )
+        return h.returncode, (h.stdout or "")
+    except Exception as e:
+        return 255, str(e)
+
+def iklan_cari_excel(out, mulai):
+    """Excel lokal (jika 'cari' ternyata selesai langsung): dari path di output / folder yang baru berubah."""
+    ditemukan = []
+    for p in re.findall(r"(/[^\s'\"]+\.xlsx)", out):
+        if os.path.isfile(p) and p not in ditemukan:
+            ditemukan.append(p)
+    for d in IKLAN_FOLDER_EXCEL:
+        try:
+            for nama in os.listdir(d):
+                if not nama.lower().endswith(".xlsx") or nama.startswith("~$"):
+                    continue
+                p = os.path.join(d, nama)
+                if os.path.isfile(p) and os.path.getmtime(p) >= time.time() - 120 and p not in ditemukan:
+                    ditemukan.append(p)
+        except OSError:
+            pass
+    return ditemukan[:5]
+
+def iklan_sync_server(files):
+    """Simpan file ke server (IDM) lewat SSH. Return (berhasil, pesan)."""
+    try:
+        h = subprocess.run(
+            ["/usr/local/bin/sync-ke-server"] + list(files),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=300, stdin=subprocess.DEVNULL,
+        )
+        pesan = ((h.stdout or "") + (h.stderr or "")).strip()[-800:]
+        return h.returncode == 0, pesan
+    except Exception as e:
+        return False, str(e)
+
+def iklan_tunggu_server(awal):
+    """Tunggu Excel baru di folder IDM server. Return (status, daftar_path_remote)."""
+    t = shlex.quote(IKLAN_TUJUAN)
+    batas = time.time() + IKLAN_TUNGGU_MAKS
+    sebelumnya = None
+    kosong = 0
+    while time.time() < batas:
+        if iklan_batal.is_set():
+            return "batal", []
+        rc, out = iklan_ssh(
+            f"find {t} -maxdepth 1 -type f -name '*.xlsx' ! -name '~$*' "
+            f"-newermt @{awal} ! -newermt @$(( $(date +%s) - {IKLAN_STABIL} )) | sort"
+        )
+        if rc == 0:
+            ada = [x.strip() for x in out.splitlines() if x.strip()]
+            if ada and ada == sebelumnya:
+                return "ada", ada[:5]
+            sebelumnya = ada
+        if IKLAN_PROSES and not sebelumnya:
+            try:
+                r = subprocess.run(["pgrep", "-f", IKLAN_PROSES], capture_output=True)
+                if r.returncode != 0:
+                    kosong += 1
+                    if kosong >= 2:
+                        return "kosong", []
+                else:
+                    kosong = 0
+            except Exception:
+                pass
+        iklan_batal.wait(IKLAN_JEDA)
+    return "timeout", []
+
+def iklan_unduh(path_remote, folder):
+    lokal = os.path.join(folder, os.path.basename(path_remote))
+    with open(lokal, "wb") as f:
+        h = subprocess.run(
+            IKLAN_SSH + ["cat " + shlex.quote(path_remote)],
+            stdout=f, stderr=subprocess.PIPE, timeout=300, stdin=subprocess.DEVNULL,
+        )
+    return lokal if h.returncode == 0 else None
+
+def iklan_worker(chat_id, args):
+    tmp = None
+    try:
+        rc, out_t = iklan_ssh("date +%s", 15)
+        awal = int(out_t.strip()) - 5 if rc == 0 and out_t.strip().isdigit() else None
+
+        prog = shutil.which(IKLAN_CMD) or ("/usr/local/bin/" + IKLAN_CMD)
+        cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [prog] + args
+        try:
+            hasil = subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=IKLAN_TIMEOUT, stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            bot.send_message(chat_id, f"❌ Perintah '{IKLAN_CMD}' tidak kembali dalam {IKLAN_TIMEOUT // 60} menit dan dihentikan.")
+            return
+
+        out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (hasil.stdout or "") + (hasil.stderr or ""))
+        if hasil.returncode != 0:
+            ekor = out.strip()[-3500:] or "(tidak ada output)"
+            bot.send_message(chat_id, f"❌ Iklan gagal (exit {hasil.returncode}):\n{ekor}")
+            return
+        ringkas = out.strip()[-1500:] or "(tidak ada output)"
+
+        # Kasus 1: 'cari' ternyata selesai langsung dan Excel ada di STB
+        files = iklan_cari_excel(out, time.time() - 120)
+        if files:
+            bot.send_message(chat_id, "✅ Pencarian selesai.\n\n" + ringkas)
+            for p in files:
+                with open(p, "rb") as f:
+                    bot.send_document(chat_id, f, caption=os.path.basename(p)[:200], timeout=300)
+            ok, pesan_sync = iklan_sync_server(files)
+            if ok:
+                bot.send_message(chat_id, "📁 Tersimpan di 192.168.18.2 /mnt/External/Downloads/IDM")
+            else:
+                bot.send_message(chat_id, "⚠️ Sync ke server gagal:\n" + pesan_sync)
+            return
+
+        # Kasus 2: pencarian berjalan di latar belakang -> tunggu hasil di server
+        bot.send_message(
+            chat_id,
+            "🔎 Pencarian sudah berjalan di STB (latar belakang).\n\n" + ringkas +
+            f"\n\nExcel dikirim otomatis ke sini setelah selesai (maks {IKLAN_TUNGGU_MAKS // 3600} jam).\n"
+            "Berhenti menunggu: /iklan batal | Hentikan pencarian: /iklan henti",
+        )
+        if awal is None:
+            bot.send_message(chat_id, "⚠️ Server 192.168.18.2 tidak terjangkau lewat SSH, jadi hasil tidak bisa ditunggu dari sini. "
+                                      "Pantau dengan 'iklan log' di terminal.")
+            return
+
+        status, remote = iklan_tunggu_server(awal)
+        if status == "batal":
+            bot.send_message(chat_id, "⏹️ Berhenti menunggu. Pencarian di STB tetap berjalan kecuali dihentikan dengan /iklan henti.")
+            return
+        if status == "timeout":
+            bot.send_message(chat_id, "⏱️ Batas waktu menunggu habis. Cek hasil langsung di folder IDM di 192.168.18.2.")
+            return
+        if status == "kosong":
+            bot.send_message(chat_id, "✅ Pencarian selesai, tetapi tidak ada file Excel yang dibuat (kemungkinan temuan 0). "
+                                      "Cek detailnya dengan 'iklan log' di terminal.")
+            return
+
+        tmp = tempfile.mkdtemp(prefix="iklan_tg_")
+        terkirim = 0
+        for rp in remote:
+            lokal = iklan_unduh(rp, tmp)
+            if lokal:
+                with open(lokal, "rb") as f:
+                    bot.send_document(chat_id, f, caption=os.path.basename(lokal)[:200], timeout=300)
+                terkirim += 1
+            else:
+                bot.send_message(chat_id, f"⚠️ Gagal mengambil {os.path.basename(rp)} dari server.")
+        bot.send_message(chat_id, f"✅ Pencarian selesai, {terkirim} file Excel terkirim.\n"
+                                  "📁 File juga tersimpan di 192.168.18.2 /mnt/External/Downloads/IDM")
+    except Exception as e:
+        try:
+            bot.send_message(chat_id, f"❌ Terjadi kesalahan: {e}")
+        except Exception:
+            pass
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        iklan_lock.release()
+
+@bot.message_handler(commands=["iklan", "Iklan"])
+def cmd_iklan(message):
+    if str(message.chat.id) != MY_CHAT_ID:
+        bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
+        return
+    rest = re.sub(r"^/iklan(?:@\w+)?", "", message.text or "", flags=re.I).strip()
+    rest = denah_normalisasi(rest)
+    if not rest:
+        bot.reply_to(message, IKLAN_BANTUAN)
+        return
+
+    kata = rest.lower()
+    if kata in ("batal", "henti", "stop"):
+        iklan_batal.set()
+        if kata == "batal":
+            bot.reply_to(message, "⏹️ Berhenti menunggu hasil. Pencarian di STB tidak dihentikan (pakai /iklan henti untuk itu).")
+            return
+        try:
+            prog = shutil.which(IKLAN_CMD_HENTI[0]) or ("/usr/local/bin/" + IKLAN_CMD_HENTI[0])
+            cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [prog] + IKLAN_CMD_HENTI[1:]
+            h = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+            teks = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (h.stdout or "") + (h.stderr or "")).strip()[-800:]
+            bot.reply_to(message, "🛑 Pencarian dihentikan.\n" + (teks or ""))
+        except Exception as e:
+            bot.reply_to(message, f"❌ Gagal menghentikan pencarian: {e}")
+        return
+
+    if denah_lock.locked():
+        bot.reply_to(message, "⏳ Denah sedang berjalan. Tunggu selesai dulu (STB hanya 1 GB RAM).")
+        return
+    if not iklan_lock.acquire(blocking=False):
+        bot.reply_to(message, "⏳ Pencarian iklan sebelumnya masih berjalan/ditunggu. "
+                              "Pakai /iklan batal atau /iklan henti dulu jika ingin mengulang.")
+        return
+    iklan_batal.clear()
+    args = rest.split()
+    bot.reply_to(message, f"🔎 Iklan diproses: {rest}\n"
+                          "Bisa lama (tergantung luas area). Hasil Excel dikirim otomatis ke sini.")
+    threading.Thread(target=iklan_worker, args=(message.chat.id, args), daemon=True).start()
+# === IKLAN END ===
+
+IKLAN_BLOCK_EOF
+
+python3 - "$BOT" "$TMP" << 'PATCH_PY_EOF'
+import os, re, sys
+
+bot_path, tmp = sys.argv[1], sys.argv[2]
+s = open(bot_path, encoding="utf-8").read()
+speed = open(os.path.join(tmp, "speedtest.blk"), encoding="utf-8").read()
+iklan = open(os.path.join(tmp, "iklan.blk"), encoding="utf-8").read()
+
+def lapor(tanda, teks):
+    print("  %s %s" % (tanda, teks))
+
+# ---------- 1. nama perintah: /status /devices /clean (alias lama tetap) ----------
+ganti = [
+    ('commands=["armbianstatus", "ArmbianStatus"]',
+     'commands=["status", "Status", "armbianstatus", "ArmbianStatus"]'),
+    ('commands=["devicesconnected", "DevicesConnected"]',
+     'commands=["devices", "Devices", "devicesconnected", "DevicesConnected"]'),
+    ('commands=["cleancache", "CleanCache"]',
+     'commands=["clean", "Clean", "cleancache", "CleanCache"]'),
+    ('arg_text = message.text.replace("/cleancache", "").replace("/CleanCache", "").strip().lower()',
+     'arg_text = re.sub(r"^/\\w+(?:@\\w+)?", "", message.text or "").strip().lower()'),
+    ('➡️ /devicesconnected - Pemindaian', '➡️ /devices - Pemindaian'),
+    ('➡️ /armbianstatus - Ringkasan', '➡️ /status - Ringkasan'),
+    ('➡️ /cleancache - Pembersihan', '➡️ /clean - Pembersihan'),
+    ('➡️ /cleancache all - Sapu', '➡️ /clean all - Sapu'),
+]
+for lama, baru in ganti:
+    if lama in s:
+        s = s.replace(lama, baru)
+        lapor("+", "nama perintah: " + lama[:45])
+lapor("=", "nama perintah /status /devices /clean OK")
+
+# ---------- 2. /clean tidak menimpa /root/cleanup.sh ----------
+s, n1 = re.subn(r'# =+\n# Isi Script Cleanup\.sh[^\n]*\n# =+\nCLEANUP_SCRIPT_CONTENT = r""".*?"""\n\n?', '', s, count=1, flags=re.S)
+pola = re.compile(
+    r'        # Tulis/update file /root/cleanup\.sh secara otomatis via sudo tee\n'
+    r'        subprocess\.run\(\n.*?\n        \)\n'
+    r'        subprocess\.run\(\["sudo", "chmod", "\+x", "/root/cleanup\.sh"\], check=True\)\n',
+    re.S)
+baru = ('        # cleanup.sh dipasang installer REFRESH; bot hanya menjalankannya (tidak menimpa)\n'
+        '        if not os.path.isfile("/root/cleanup.sh"):\n'
+        '            bot.send_message(message.chat.id, "❌ /root/cleanup.sh belum ada. Jalankan dulu installer REFRESH dari menu AI.")\n'
+        '            return\n')
+s, n2 = pola.subn(baru, s, count=1)
+s = s.replace("Memperbarui `/root/cleanup.sh` & menyapu bersih SEMUA", "Menjalankan `/root/cleanup.sh --all`: menyapu bersih SEMUA")
+s = s.replace("Memperbarui `/root/cleanup.sh` & menjalankan pembersihan menyeluruh", "Menjalankan `/root/cleanup.sh`: pembersihan menyeluruh")
+s = s.replace("timeout=180\n", "timeout=300\n").replace("timeout > 180 detik", "timeout > 300 detik")
+if n1 or n2:
+    lapor("+", "/clean: salinan cleanup.sh tertanam dibuang (blok=%d, langkah tee=%d)" % (n1, n2))
+else:
+    lapor("=", "/clean sudah tidak menimpa cleanup.sh")
+
+# ---------- 3. /speedtest ----------
+B, E = "# === SPEEDTEST-PATCH-1 BEGIN ===", "# === SPEEDTEST-PATCH-1 END ==="
+s = re.sub(re.escape(B) + r".*?" + re.escape(E) + r"\n\n?", "", s, flags=re.S)
+m = re.search(r'^@bot\.message_handler\(commands=\["run", "Run"\]', s, re.M)
+if m:
+    pos = m.start()
+else:
+    pos = s.rfind("bot.infinity_polling(")
+    if pos < 0:
+        sys.exit("Titik sisip speedtest tidak ditemukan; bot.py tidak diubah.")
+s = s[:pos] + speed + s[pos:]
+if 'BotCommand("speedtest"' not in s:
+    s = re.sub(r'^([ \t]*)(telebot\.types\.BotCommand\("restartservices"[^\n]*,[ \t]*)\n',
+               lambda mm: mm.group(0) + mm.group(1) + 'telebot.types.BotCommand("speedtest", "Tes kecepatan internet"),\n',
+               s, count=1, flags=re.M)
+if "/speedtest -" not in s:
+    s = re.sub(r'^([ \t]*)("➡️ /restartservices[^\n]*\\n"[ \t]*)\n',
+               lambda mm: mm.group(0) + mm.group(1) + '"➡️ /speedtest - Tes kecepatan internet\\n"\n',
+               s, count=1, flags=re.M)
+lapor("+", "/speedtest dan /run speedtest terpasang")
+
+# ---------- 4. /iklan (versi terbaru = patch-3: batal, henti, tunggu Excel di server) ----------
+s = re.sub(r"# === IKLAN BEGIN.*?# === IKLAN END ===\n*", lambda mm: "", s, flags=re.S)
+marker = '@bot.message_handler(commands=["start", "Start", "help", "Help"])'
+if marker not in s:
+    sys.exit("Penanda handler /start tidak ditemukan; bot.py tidak diubah.")
+s = s.replace(marker, iklan + marker, 1)
+if 'BotCommand("iklan"' not in s:
+    s = re.sub(r'^([ \t]*)(telebot\.types\.BotCommand\("denah"[^\n]*,[ \t]*)\n',
+               lambda mm: mm.group(0) + mm.group(1) + 'telebot.types.BotCommand("iklan", "Iklan jual/sewa"),\n',
+               s, count=1, flags=re.M)
+bagian_menu = s.split("def send_welcome", 1)[-1].split("@bot.message_handler", 1)[0]
+if "/iklan" not in bagian_menu:
+    lama = '"➡️ /run sudo denah koordinat radius - Sama dengan /denah"'
+    if lama in s:
+        s = s.replace(lama,
+            '"➡️ /run sudo denah koordinat radius - Sama dengan /denah\\n"\n'
+            '        "➡️ /iklan koordinat radius - Cari papan jual/sewa (hasil Excel)"', 1)
+lapor("+", "/iklan (patch-3) terpasang")
+
+open(bot_path, "w", encoding="utf-8").write(s)
+PATCH_PY_EOF
+if [ $? -ne 0 ]; then
+  echo "[-] Patch gagal, bot.py dikembalikan dari backup."
+  cp -a "$BACKUP" "$BOT"; exit 1
+fi
+
+if ! python3 -m py_compile "$BOT"; then
+  echo "[-] Sintaks bot.py error setelah patch, dikembalikan dari backup."
+  cp -a "$BACKUP" "$BOT"; exit 1
+fi
+rm -rf "$(dirname "$BOT")/__pycache__/$(basename "$BOT" .py)".*.pyc 2>/dev/null || true
+
+# ---------- restart bot (satu kali) ----------
+SVC="armbianbot.service"
+if ! systemctl list-unit-files "$SVC" 2>/dev/null | grep -q "^$SVC"; then
+  SVC="$(basename "$(grep -lE "armbian-bot|bot\.py" /etc/systemd/system/*.service 2>/dev/null | head -1)" 2>/dev/null)"
+fi
+if [ -n "$SVC" ] && [ "$SVC" != "." ]; then
+  systemctl restart "$SVC"
+  sleep 4
+  if systemctl is-active --quiet "$SVC"; then
+    echo "[+] Bot aktif ($SVC)."
+  else
+    echo "[-] Bot tidak aktif setelah restart, mengembalikan bot.py dari backup..."
+    journalctl -u "$SVC" -n 15 --no-pager 2>/dev/null
+    cp -a "$BACKUP" "$BOT"; systemctl restart "$SVC"
+    echo "    Jika log menyebut api_keys/token: isi dulu token Telegram (langkah 'Token API')."
+    exit 1
+  fi
+else
+  echo "[!] Service bot tidak terdeteksi. Restart bot manual."
+fi
+
+# ---------- SSH key ke server (menggantikan baris ssh-copy-id di menu AI) ----------
+echo "[+] Memeriksa SSH ke $SERVER ..."
+if ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "$SERVER" true 2>/dev/null; then
+  echo "[+] SSH ke server sudah OK (tanpa password)."
+else
+  if ! ls /root/.ssh/id_ed25519 /root/.ssh/id_rsa >/dev/null 2>&1; then
+    mkdir -p /root/.ssh && chmod 700 /root/.ssh
+    ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
+  fi
+  echo "[+] Menyalin SSH key ke $SERVER (masukkan password server jika diminta)..."
+  ssh-copy-id "$SERVER" || echo "[!] ssh-copy-id gagal. /iklan tetap terpasang, tapi pengiriman hasil dari server butuh SSH key. Ulangi: ssh-copy-id $SERVER"
+fi
+
+echo "--------------------------------------------------"
+echo "[+] SELESAI. Perintah bot: /status /devices /clean /speedtest /denah /iklan"
+echo "    Backup bot.py: $BACKUP"
+echo "--------------------------------------------------"
