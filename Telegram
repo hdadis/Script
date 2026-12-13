@@ -251,10 +251,10 @@ try:
     bot.delete_webhook()
     bot.set_my_commands([
         telebot.types.BotCommand("ipaddress", "IP"),
-        telebot.types.BotCommand("armbianstatus", "Status"),
-        telebot.types.BotCommand("devicesconnected", "Devices"),
-        telebot.types.BotCommand("cleancache", "Pembersihan menyeluruh, Nginx & cek disk"),
-        telebot.types.BotCommand("restartservices", "Restart service smbd & cups"),
+        telebot.types.BotCommand("status", "Status"),
+        telebot.types.BotCommand("devices", "Devices"),
+        telebot.types.BotCommand("clean", "Pembersihan menyeluruh"),
+        telebot.types.BotCommand("restartservices", "Restart smbd & cups"),
         telebot.types.BotCommand("denah", "Diagram radar lokasi strategis"),
     ])
 except Exception as e:
