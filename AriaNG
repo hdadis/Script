@@ -1,0 +1,39 @@
+set +H
+cat > /root/patch-aria2-1.sh <<'EOF'
+#!/bin/bash
+# patch-aria2-1.sh - perbaiki "Authorization Failed" di AriaNg (tanpa install ulang)
+CONF=/root/.aria2/aria2.conf
+[ -f "$CONF" ] || { echo "Tidak ada $CONF"; exit 1; }
+cp "$CONF" "$CONF.bak-patch1"
+
+setkv() {
+  if grep -q "^$1=" "$CONF"; then sed -i "s|^$1=.*|$1=$2|" "$CONF"
+  else echo "$1=$2" >> "$CONF"; fi
+}
+
+S=$(grep '^rpc-secret=' "$CONF" | cut -d= -f2-)
+[ -z "$S" ] && S=$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)
+
+setkv enable-rpc true
+setkv rpc-listen-all true
+setkv rpc-allow-origin-all true
+setkv rpc-secret "$S"
+
+systemctl restart aria2
+sleep 2
+
+P=$(grep '^rpc-listen-port=' "$CONF" | cut -d= -f2); P=${P:-6800}
+R=$(curl -s -d "{\"jsonrpc\":\"2.0\",\"id\":\"t\",\"method\":\"aria2.getVersion\",\"params\":[\"token:$S\"]}" "http://127.0.0.1:$P/jsonrpc")
+case "$R" in
+  *'"version"'*) echo "[OK] RPC aria2 menerima token." ;;
+  *) echo "[GAGAL] RPC tidak merespons benar: $R"; exit 1 ;;
+esac
+
+IP=$(hostname -I | awk '{print $1}')
+B=$(printf '%s' "$S" | base64 -w0)
+echo
+echo "Buka link ini di browser (host, port, token terisi otomatis):"
+printf 'http://%s:6880/#!/settings/rpc/set/http/%s/%s/jsonrpc/%s\n' "$IP" "$IP" "$P" "$B"
+EOF
+chmod +x /root/patch-aria2-1.sh
+/root/patch-aria2-1.sh
