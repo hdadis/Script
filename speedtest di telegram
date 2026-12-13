@@ -1,0 +1,212 @@
+#!/bin/bash
+# ==============================================================================
+# patch-bot-speedtest-1.sh
+# Menambah perintah Speedtest ke bot Telegram (/root/armbian-bot/bot.py)
+# Perbaikan DI TEMPAT: bot.py yang sudah ada dipatch, bukan ditimpa.
+#
+#   /speedtest            -> jalankan speedtest, hasil dikirim ke Telegram
+#   /run speedtest        -> sama saja  (juga: /run sudo speedtest)
+#
+# Aman dijalankan berulang kali (blok lama diganti, tidak dobel).
+# Script Speedtest di terminal tidak disentuh sama sekali.
+# ==============================================================================
+
+if [ "$EUID" -ne 0 ]; then
+  echo "[-] Jalankan sebagai root: sudo bash $0"
+  exit 1
+fi
+
+BOT="${BOT:-/root/armbian-bot/bot.py}"
+BACKUP="$BOT.bak-speedtest-1"
+
+if [ ! -f "$BOT" ]; then
+  echo "[-] $BOT tidak ditemukan. Pasang dulu bot Telegram (installer Telegram)."
+  exit 1
+fi
+
+if ! grep -q "MY_CHAT_ID" "$BOT"; then
+  echo "[-] bot.py tidak memakai MY_CHAT_ID, patch dibatalkan agar tidak merusak bot."
+  exit 1
+fi
+
+if ! command -v speedtest >/dev/null 2>&1; then
+  echo "[!] Perintah 'speedtest' belum terpasang di STB."
+  echo "    Patch tetap dipasang, tapi jalankan dulu installer Speedtest dari menu AI."
+fi
+
+echo "[+] Backup bot.py -> $BACKUP"
+cp -f "$BOT" "$BACKUP"
+
+echo "[+] Menambahkan fitur Speedtest ke bot.py..."
+BOT="$BOT" python3 - <<'PYEOF'
+import os
+import re
+import sys
+
+path = os.environ["BOT"]
+with open(path, "r", encoding="utf-8") as f:
+    src = f.read()
+
+BEGIN = "# === SPEEDTEST-PATCH-1 BEGIN ==="
+END = "# === SPEEDTEST-PATCH-1 END ==="
+
+BLOK = r'''# === SPEEDTEST-PATCH-1 BEGIN ===
+# Speedtest via Telegram: /speedtest  atau  /run speedtest  (memanggil CLI Ookla 'speedtest').
+# Speedtest tetap bisa dijalankan mandiri lewat terminal; bot hanya memanggilnya.
+import json as _sp_json
+
+SPEEDTEST_TIMEOUT = 180
+speedtest_lock = threading.Lock()
+
+def speedtest_dari_run(teks):
+    t = (teks or "").strip()
+    return re.match(r"^/run(?:@\w+)?\s+(?:sudo\s+)?speedtest\s*$", t, re.I) is not None
+
+def speedtest_format(d):
+    dl = d.get("download", {}).get("bandwidth", 0) * 8 / 1e6
+    ul = d.get("upload", {}).get("bandwidth", 0) * 8 / 1e6
+    ping = d.get("ping", {})
+    srv = d.get("server", {})
+    baris = [
+        "🚀 Hasil Speedtest",
+        "",
+        f"⬇️ Download : {dl:.2f} Mbps",
+        f"⬆️ Upload   : {ul:.2f} Mbps",
+        f"📡 Ping     : {ping.get('latency', 0):.1f} ms (jitter {ping.get('jitter', 0):.1f} ms)",
+    ]
+    if "packetLoss" in d:
+        baris.append(f"📉 Packet loss : {d['packetLoss']:.1f}%")
+    baris.append(f"🏢 ISP      : {d.get('isp', '-')}")
+    baris.append(f"🖥️ Server   : {srv.get('name', '-')} - {srv.get('location', '-')}")
+    ip_ext = d.get("interface", {}).get("externalIp")
+    if ip_ext:
+        baris.append(f"🌐 IP publik : {ip_ext}")
+    url = d.get("result", {}).get("url")
+    if url:
+        baris.append(f"🔗 {url}")
+    return "\n".join(baris)
+
+def speedtest_worker(chat_id):
+    try:
+        cmd = [] if os.geteuid() == 0 else ["sudo"]
+        cmd += ["speedtest", "--accept-license", "--accept-gdpr", "-f", "json"]
+        try:
+            hasil = subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=SPEEDTEST_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            bot.send_message(chat_id, f"❌ Speedtest melebihi batas waktu ({SPEEDTEST_TIMEOUT // 60} menit) dan dihentikan.")
+            return
+
+        data = None
+        for baris in reversed((hasil.stdout or "").splitlines()):
+            baris = baris.strip()
+            if baris.startswith("{"):
+                try:
+                    kandidat = _sp_json.loads(baris)
+                except ValueError:
+                    continue
+                if kandidat.get("type") == "result":
+                    data = kandidat
+                    break
+
+        if hasil.returncode == 0 and data:
+            bot.send_message(chat_id, speedtest_format(data))
+        else:
+            out = ((hasil.stdout or "") + (hasil.stderr or "")).strip()[-3500:] or "(tidak ada output)"
+            bot.send_message(chat_id, f"❌ Speedtest gagal (exit {hasil.returncode}):\n{out}")
+    except Exception as e:
+        try:
+            bot.send_message(chat_id, f"❌ Terjadi kesalahan: {e}")
+        except Exception:
+            pass
+    finally:
+        speedtest_lock.release()
+
+def speedtest_mulai(message):
+    if str(message.chat.id) != str(MY_CHAT_ID):
+        bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
+        return
+    if not shutil.which("speedtest"):
+        bot.reply_to(message, "❌ Perintah 'speedtest' belum terpasang di STB. Jalankan dulu installer Speedtest.")
+        return
+    if not speedtest_lock.acquire(blocking=False):
+        bot.reply_to(message, "⏳ Speedtest sebelumnya masih berjalan. Tunggu sampai selesai.")
+        return
+    bot.reply_to(message, "🚀 Speedtest berjalan, biasanya 30–60 detik. Hasil dikirim otomatis ke sini.")
+    threading.Thread(target=speedtest_worker, args=(message.chat.id,), daemon=True).start()
+
+# Didaftarkan SEBELUM handler /run biasa, sehingga hanya '/run speedtest' yang dicegat;
+# semua perintah /run lainnya tetap berjalan normal.
+@bot.message_handler(commands=["run", "Run"], func=lambda m: speedtest_dari_run(m.text))
+def run_speedtest(message):
+    speedtest_mulai(message)
+
+@bot.message_handler(commands=["speedtest", "Speedtest"])
+def cmd_speedtest(message):
+    speedtest_mulai(message)
+# === SPEEDTEST-PATCH-1 END ===
+
+'''
+
+# 1. Buang blok lama jika patch dijalankan ulang
+src = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n\n?", "", src, flags=re.S)
+
+# 2. Sisipkan sebelum handler /run pertama (supaya dicek lebih dulu), cadangan: sebelum polling
+m = re.search(r'^@bot\.message_handler\(commands=\["run", "Run"\]', src, re.M)
+if not m:
+    pos = src.rfind("bot.infinity_polling(")
+    if pos < 0:
+        print("[-] Titik sisip tidak ditemukan di bot.py, patch dibatalkan.")
+        sys.exit(2)
+    sisip = pos
+else:
+    sisip = m.start()
+src = src[:sisip] + BLOK + src[sisip:]
+
+# 3. Daftar perintah (menu "/" di Telegram), dilewati jika barisnya tidak ditemukan
+if 'BotCommand("speedtest"' not in src:
+    src = re.sub(
+        r'^([ \t]*)(telebot\.types\.BotCommand\("restartservices"[^\n]*,[ \t]*)\n',
+        lambda mm: mm.group(0) + mm.group(1) + 'telebot.types.BotCommand("speedtest", "Tes kecepatan internet"),\n',
+        src, count=1, flags=re.M,
+    )
+
+# 4. Menu /start dan /help, dilewati jika barisnya tidak ditemukan
+if "/speedtest -" not in src:
+    src = re.sub(
+        r'^([ \t]*)("➡️ /restartservices[^\n]*\\n"[ \t]*)\n',
+        lambda mm: mm.group(0) + mm.group(1) + '"➡️ /speedtest - Tes kecepatan internet\\n"\n',
+        src, count=1, flags=re.M,
+    )
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write(src)
+print("[+] bot.py berhasil dipatch.")
+PYEOF
+if [ $? -ne 0 ]; then
+  echo "[-] Patch gagal, mengembalikan bot.py dari backup."
+  cp -f "$BACKUP" "$BOT"
+  exit 1
+fi
+
+echo "[+] Cek sintaks bot.py..."
+if ! python3 -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" "$BOT"; then
+  echo "[-] Sintaks bot.py error setelah patch, mengembalikan dari backup."
+  cp -f "$BACKUP" "$BOT"
+  exit 1
+fi
+
+echo "[+] Restart bot..."
+systemctl restart armbianbot.service
+sleep 3
+if systemctl is-active --quiet armbianbot.service; then
+  echo "[+] Selesai! Bot aktif. Coba di Telegram:  /speedtest   atau   /run speedtest"
+else
+  echo "[-] Bot tidak aktif setelah restart, mengembalikan bot.py dari backup..."
+  cp -f "$BACKUP" "$BOT"
+  systemctl restart armbianbot.service
+  journalctl -u armbianbot.service -n 15 --no-pager
+  exit 1
+fi
