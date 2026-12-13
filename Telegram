@@ -658,18 +658,19 @@ def send_welcome(message):
         "🤖 *Armbian Bot Ready!*\n\n"
         "Perintah yang tersedia:\n"
         "➡️ /ipaddress - Detail IP publik server\n"
-        "➡️ /devicesconnected - Pemindaian perangkat di LAN\n"
-        "➡️ /armbianstatus - Ringkasan lengkap status server\n"
+        "➡️ /devices - Pemindaian perangkat di LAN\n"
+        "➡️ /status - Ringkasan lengkap status server\n"
         "➡️ /run <perintah> - Jalankan perintah terminal\n"
-        "➡️ /cleancache - Pembersihan (>5 jam), Nginx & cek disk\n"
-        "➡️ /cleancache all - Sapu bersih semua file unduhan sekarang\n"
+        "➡️ /clean - Pembersihan (>5 jam), Nginx & cek disk\n"
+        "➡️ /clean all - Sapu bersih semua file unduhan sekarang\n"
         "➡️ /restartservices - Restart service smbd & cups\n"
         "➡️ /denah koordinat radius - Diagram radar lokasi strategis\n"
         "➡️ /run sudo denah koordinat radius - Sama dengan /denah"
     )
     bot.reply_to(message, menu, parse_mode="Markdown")
 
-@bot.message_handler(commands=["armbianstatus", "ArmbianStatus"])
+# /status (alias lama: /armbianstatus)
+@bot.message_handler(commands=["status", "Status", "armbianstatus", "ArmbianStatus"])
 def send_status(message):
     suhu = get_cpu_temp()
     ram = psutil.virtual_memory()
@@ -691,7 +692,8 @@ def send_ip_details(message):
     hasil_ip = get_ip_details()
     bot.send_message(message.chat.id, f"```{hasil_ip}```", parse_mode="Markdown")
 
-@bot.message_handler(commands=["devicesconnected", "DevicesConnected"])
+# /devices (alias lama: /devicesconnected)
+@bot.message_handler(commands=["devices", "Devices", "devicesconnected", "DevicesConnected"])
 def send_network_devices(message):
     bot.reply_to(message, "🔍 Sedang memindai jaringan lokal, mohon tunggu...")
     hasil_jaringan = get_local_devices()
@@ -729,13 +731,14 @@ def execute_shell_command(message):
         
     bot.send_message(message.chat.id, f"💻 *Output Terminal:*\n```{output}```", parse_mode="Markdown")
 
-@bot.message_handler(commands=["cleancache", "CleanCache"])
+# /clean [all] (alias lama: /cleancache)
+@bot.message_handler(commands=["clean", "Clean", "cleancache", "CleanCache"])
 def execute_clean_cache(message):
     if str(message.chat.id) != MY_CHAT_ID:
         bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
         return
     
-    arg_text = message.text.replace("/cleancache", "").replace("/CleanCache", "").strip().lower()
+    arg_text = re.sub(r"^/\w+(?:@\w+)?", "", message.text or "").strip().lower()
     cmd_args = ["sudo", "/bin/bash", "/root/cleanup.sh"]
     if arg_text in ["all", "--all", "force"]:
         cmd_args.append("--all")
