@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# patch-token-1.sh
+# Token API (v2)
 # Satu gudang token untuk semua installer: /root/api_keys.py (dibuat installer Denah).
-#  1. Mengisi/mengubah: key Gemini (sampai 6), token bot Telegram, chat ID Telegram
+#  1. Mengisi/mengubah: key Gemini (sampai 6), token bot Telegram, chat ID Telegram,
+#     nama remote rclone GDrive dan folder GDrive (dipakai installer OCR)
 #  2. Menambal di tempat (bukan install ulang) skrip yang masih punya token sendiri:
 #       - /root/armbian-bot/bot.py         (Telegram)
 #       - analisis_excel.py                (AI - Gemini, tadinya GEMINI_KEY_1..6 / "Hayook di isi")
 #       - /opt/cari-papan/cari_papan.py    (iklan / Mapping, hanya sebagai cadangan jika GEMINI_KEYS kosong)
-# Aman dijalankan ulang. Jalankan SETELAH installer Denah, Telegram, AI - Gemini, Mapping.
+# Aman dijalankan ulang. Jalankan SETELAH installer Denah, Telegram, AI - Gemini, Mapping
+# dan SEBELUM installer OCR.
 set -uo pipefail
 
 KEYS="/root/api_keys.py"
@@ -33,24 +35,44 @@ for i in 1 2 3 4 5 6; do
 done
 TG_TOKEN="$(rahasia "Token bot Telegram (Enter = tetap): ")"
 TG_CHAT="$(tanya "Chat ID Telegram (Enter = tetap): ")"
+echo
+echo "Pengaturan OCR (GDrive via rclone). Tanpa spasi pada nama."
+GD_REMOTE="$(tanya "Nama remote rclone GDrive (Enter = tetap / default gdrive): ")"
+GD_FOLDER="$(tanya "Folder GDrive untuk OCR (Enter = tetap / default OCR): ")"
 
 cp -a "$KEYS" "$KEYS.bak.$STAMP"
-NEW_GEMINI="$G" NEW_TG_TOKEN="$TG_TOKEN" NEW_TG_CHAT="$TG_CHAT" python3 - "$KEYS" <<'PY' || { echo "Gagal mengubah $KEYS, dikembalikan."; cp -a "$KEYS.bak.$STAMP" "$KEYS"; exit 1; }
+NEW_GEMINI="$G" NEW_TG_TOKEN="$TG_TOKEN" NEW_TG_CHAT="$TG_CHAT" \
+NEW_GD_REMOTE="$GD_REMOTE" NEW_GD_FOLDER="$GD_FOLDER" python3 - "$KEYS" <<'PY' || { echo "Gagal mengubah $KEYS, dikembalikan."; cp -a "$KEYS.bak.$STAMP" "$KEYS"; exit 1; }
 import os, re, sys, json
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
+
 g = [k for k in os.environ.get("NEW_GEMINI", "").split(",") if k]
 if g:
     blok = "GEMINI_KEYS = [\n" + "".join("    %s,\n" % json.dumps(k) for k in g) + "]"
     s, n = re.subn(r"^GEMINI_KEYS\s*=\s*\[.*?^\]", lambda m: blok, s, count=1, flags=re.S | re.M)
     if n != 1:
         sys.exit("Blok GEMINI_KEYS tidak ditemukan")
-for nama, env in (("telegram_token", "NEW_TG_TOKEN"), ("telegram_chat_id", "NEW_TG_CHAT")):
-    v = os.environ.get(env, "")
-    if v:
-        s, n = re.subn(r'("%s"\s*:\s*)"[^"]*"' % nama, lambda m: m.group(1) + json.dumps(v), s, count=1)
-        if n != 1:
-            sys.exit("Entri %s tidak ditemukan" % nama)
+
+def atur(s, nama, nilai, default=""):
+    """Ubah entri di dict KEYS; jika entrinya belum ada, sisipkan di awal blok KEYS."""
+    pola = r'("%s"\s*:\s*)"[^"]*"' % re.escape(nama)
+    if re.search(pola, s):
+        if nilai:
+            s = re.sub(pola, lambda m: m.group(1) + json.dumps(nilai), s, count=1)
+        return s
+    isi = nilai or default
+    s, n = re.subn(r'^(KEYS\s*=\s*\{[ \t]*\n)',
+                   lambda m: m.group(1) + "    %s: %s,\n" % (json.dumps(nama), json.dumps(isi)),
+                   s, count=1, flags=re.M)
+    if n != 1:
+        sys.exit("Blok KEYS tidak ditemukan")
+    return s
+
+s = atur(s, "telegram_token",   os.environ.get("NEW_TG_TOKEN", ""))
+s = atur(s, "telegram_chat_id", os.environ.get("NEW_TG_CHAT", ""))
+s = atur(s, "gdrive_remote",    os.environ.get("NEW_GD_REMOTE", ""), "gdrive")
+s = atur(s, "gdrive_folder",    os.environ.get("NEW_GD_FOLDER", ""), "OCR")
 open(p, "w", encoding="utf-8").write(s)
 PY
 chmod 600 "$KEYS"
@@ -136,3 +158,4 @@ else echo "  - $PAPAN belum ada (installer Mapping belum dijalankan)"; fi
 echo
 echo "Selesai. Ubah token cukup di satu tempat: nano $KEYS  (atau jalankan ulang skrip ini)."
 echo "Cadangan: $KEYS.bak.$STAMP dan *.bak.$STAMP di tiap file yang ditambal."
+echo "Login GDrive (rclone) dilakukan oleh installer OCR; token loginnya tersimpan di rclone.conf, bukan di sini."
