@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Armbian 24 / Ubuntu Jammy. Pakai: sudo bash repair-mocp.sh [ID_KARTU]
+# Default untuk GeneralPlus USB Audio Device, mixer Speaker.
+# Mengubah default ALSA sistem dan empat opsi MOC pada root dan dadi.
+# Tidak menghapus playlist, tidak mematikan proses, tidak mengubah password/shell.
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 077
+die(){ echo "Gagal: $*" >&2; exit 1; }
+[[ $EUID == 0 ]] || die 'Jalankan dengan sudo bash repair-mocp.sh'
+card=${1:-Device}
+[[ $# -le 1 && $card =~ ^[a-zA-Z0-9_-]+$ ]] || die 'Gunakan ID kartu dari /proc/asound/card*/id.'
+cd /
+exec 9>/run/repair-mocp.lock
+flock -n 9 || die 'Repair lain sedang berjalan.'
+id dadi >/dev/null 2>&1 || die 'Akun dadi belum ada. Buat akun tersebut terlebih dahulu.'
+getent group audio >/dev/null || die 'Grup audio tidak ditemukan.'
+echo '[1/5] Memeriksa paket'
+packages=()
+command -v mocp >/dev/null || packages+=(moc)
+if ! command -v amixer >/dev/null || ! command -v aplay >/dev/null; then packages+=(alsa-utils); fi
+if (( ${#packages[@]} )); then
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+fi
+
+echo '[2/5] Memeriksa kartu USB dan mixer'
+found=0
+for f in /proc/asound/card*/id; do
+  [[ -r $f ]] || continue
+  if [[ $(cat "$f") == "$card" && -r ${f%/id}/stream0 ]]; then found=1; break; fi
+done
+if (( ! found )); then
+  aplay -l || true
+  die "USB '$card' tidak ditemukan. Cek sambungan atau ID kartu."
+fi
+devices=$(aplay -l)
+grep -F " $card [" <<<"$devices" | grep -q 'device 0:' || die "Output playback device 0 tidak ditemukan pada $card."
+amixer -c "$card" sget Speaker >/dev/null || die 'Mixer Speaker tidak ditemukan. Konfigurasi tidak diubah.'
+conf=/etc/asound.conf
+[[ ! -L $conf && ( ! -e $conf || -f $conf ) ]] || die "$conf bukan file biasa."
+bak=$(mktemp -d /root/repair-mocp.XXXXXXXX)
+echo "Cadangan: $bak"
+declare -A homes
+# Operasi pada home Samba dijalankan dengan hak akun pemiliknya.
+as_user(){
+ local u=$1; shift
+ runuser -u "$u" -- env -i HOME="${homes[$u]}" USER="$u" LOGNAME="$u" PATH="$PATH" LC_ALL=C "$@"
+}
+userfile(){
+ set -e
+ umask 077
+ cd "$HOME"
+ [[ ! -L .moc ]] || { echo '.moc berupa tautan' >&2; exit 1; }
+ mkdir -p .moc
+ cd .moc
+ [[ ! -L config && ( ! -e config || -f config ) ]] || exit 1
+ case "$1" in
+   read) [[ -w . ]] || exit 1
+         if [[ -f config ]]; then cat config; else exit 42; fi; return;;
+   remove) rm -f -- config; return;;
+ esac
+ t=$(mktemp .repair.XXXXXXXX)
+ trap 'rm -f -- "$t"' EXIT
+ cat > "$t"
+ chmod 600 "$t"
+ mv -fT "$t" config
+}
+uf(){ as_user "$1" bash --noprofile --norc -c "$(declare -f userfile); userfile $2"; }
+for u in root dadi; do
+  homes[$u]=$(getent passwd "$u" | cut -d: -f6)
+  [[ ${homes[$u]} == /* && ${homes[$u]} != / && -d ${homes[$u]} ]] || die "Home $u tidak tersedia."
+  if uf "$u" read > "$bak/$u.config"; then :
+  else
+    rc=$?
+    [[ $rc == 42 ]] || die "Periksa izin ${homes[$u]}/.moc/config"
+    touch "$bak/$u.absent"
+  fi
+  awk 'tolower($0) !~ /^[[:space:]]*(sounddriver|alsadevice|alsamixer1|alsamixer2)[[:space:]]*[+]?=/{print}' "$bak/$u.config" > "$bak/$u.new"
+  cat >> "$bak/$u.new" <<'MOC'
+SoundDriver = ALSA
+ALSADevice = default
+ALSAMixer1 = Speaker
+ALSAMixer2 = Speaker
+MOC
+done
+if [[ -f $conf ]]; then cp -p "$conf" "$bak/asound.conf"; fi
+cat > "$bak/alsa.new" <<ALSA
+pcm.!default {
+    type plug
+    slave.pcm "hw:CARD=$card,DEV=0"
+}
+ctl.!default {
+    type hw
+    card "$card"
+}
+ALSA
+echo '[3/5] Menyiapkan akses audio dadi'
+if [[ " $(id -nG dadi) " != *" audio "* ]]; then
+  usermod -aG audio dadi
+  echo 'Grup audio ditambahkan. Login ulang sesi dadi sebelum membuka MOC.'
+fi
+changed=()
+alsa=0
+tmp=''
+rollback(){
+ local rc=$?
+ trap - EXIT
+ set +e
+ if ((rc)); then
+  echo "Repair gagal. Memulihkan file konfigurasi. Cadangan: $bak" >&2
+  for u in "${changed[@]}"; do
+    if [[ -e $bak/$u.absent ]]; then uf "$u" remove; else uf "$u" write < "$bak/$u.config"; fi
+  done
+  if ((alsa)); then
+    if [[ -f $bak/asound.conf ]]; then cp -p "$bak/asound.conf" "$conf"; else rm -f "$conf"; fi
+  fi
+ fi
+ if [[ -n $tmp ]]; then rm -f "$tmp"; fi
+ exit "$rc"
+}
+trap rollback EXIT
+trap 'exit 130' INT TERM HUP
+echo '[4/5] Menerapkan default ALSA dan konfigurasi MOC'
+if ! cmp -s "$conf" "$bak/alsa.new"; then
+ tmp=$(mktemp /etc/.asound.XXXXXXXX)
+ install -m 0644 "$bak/alsa.new" "$tmp"
+ alsa=1
+ mv -fT "$tmp" "$conf"
+ tmp=''
+fi
+for u in root dadi; do
+  as_user "$u" amixer -D default sget Speaker >/dev/null || die "Mixer default gagal untuk $u. Cek ~/.asoundrc."
+  changed+=("$u")
+  uf "$u" write < "$bak/$u.new"
+  uf "$u" read | cmp - "$bak/$u.new"
+done
+echo '[5/5] Memeriksa status Speaker'
+mixer=$(amixer -c "$card" sget Speaker)
+if [[ $mixer == *'[off]'* ]]; then
+  amixer -c "$card" sset Speaker unmute >/dev/null
+  alsactl store "$card" || echo 'Peringatan: status unmute belum tersimpan.'
+fi
+trap - EXIT INT TERM HUP
+echo "Konfigurasi selesai. USB $card, mixer Speaker. Volume tidak dinaikkan."
+echo 'Jika MOC masih aktif, tekan Q besar dari akun yang menjalankannya.'
+echo 'Buka dengan mocp pada satu akun saja. Tidak perlu reboot.'
+echo 'Tes suara opsional saat MOC berhenti: speaker-test -D default -c 2 -t wav -l 1'
