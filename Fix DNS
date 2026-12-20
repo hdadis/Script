@@ -1,0 +1,404 @@
+#!/bin/bash
+# DNS-STB | Armbian 24, HG680P | konfigurasi setelah kedua layanan terpasang.
+# sudo bash DNS-STB.sh --cek     pemeriksaan tanpa mengubah pengaturan
+# sudo bash DNS-STB.sh           terapkan, periksa dan pulihkan jika gagal
+# Profil khusus eth0 HG680P 74:51:BA:0F:2E:E1. DHCP ONT tetap aktif.
+# --jaringan hanya menyimpan IPv4 statis, tanpa restart atau perubahan DNS layanan.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
+umask 077
+cd /
+if [[ ${1:-} == --help ]]; then echo 'sudo bash DNS-STB.sh [--cek | --jaringan]'; exit 0; fi
+[[ $EUID == 0 ]] || { echo "Jalankan dengan sudo bash DNS-STB.sh"; exit 1; }
+exec /usr/bin/python3 -IBu - "$@" <<'PY'
+import sys, os, re, time, signal, fcntl, tempfile, shutil, subprocess, json
+from pathlib import Path
+try:
+    import yaml
+except ImportError:
+    sys.exit("Perlu python3-yaml. Pasang dengan apt-get update && apt-get install python3-yaml")
+
+IP="192.168.18.2"
+U=Path("/etc/unbound/unbound.conf.d/unbound.conf")
+A=Path("/opt/AdGuardHome/AdGuardHome.yaml")
+KEY=Path("/var/lib/unbound/root.key")
+CA=Path("/etc/ssl/certs/ca-certificates.crt")
+LOCAL="127.0.0.1:5335"
+SERVERS=["9.9.9.9@853#dns.quad9.net","149.112.112.112@853#dns.quad9.net"]
+RULES={
+    "interface":"127.0.0.1","port":"5335","do-ip4":"yes","do-ip6":"no",
+    "prefer-ip6":"no","do-udp":"yes","do-tcp":"yes","access-control":"127.0.0.0/8 allow",
+    "hide-identity":"yes","hide-version":"yes","harden-glue":"yes",
+    "harden-dnssec-stripped":"yes","harden-referral-path":"yes","use-caps-for-id":"no",
+    "qname-minimisation":"yes","prefetch":"yes",
+    "auto-trust-anchor-file":'"'+str(KEY)+'"',
+    "tls-cert-bundle":str(CA)
+}
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+
+def run(*args,timeout=30):
+    p=subprocess.run(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                     text=True,errors="replace",timeout=timeout)
+    if p.returncode:
+        if args[0]=="unbound-checkconf": print(p.stderr.strip()[:450])
+        raise ValueError("Gagal menjalankan "+" ".join(args[:3]))
+    return p.stdout.strip()
+
+def secure(p):
+    s=p.lstat()
+    require(p.resolve()==p and p.is_file() and s.st_nlink==1 and not s.st_uid and not s.st_mode&0o022,
+            "Periksa kepemilikan, izin atau symlink "+str(p))
+    for parent in p.parents:
+        st=parent.stat()
+        require(not st.st_uid and not st.st_mode&0o022,"Direktori tidak aman "+str(parent))
+
+def atomic(p,data,source):
+    st=source.stat()
+    fd,name=tempfile.mkstemp(dir=p.parent,prefix=".dns-stb-")
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(data)
+            os.fchown(f.fileno(),st.st_uid,st.st_gid)
+            os.fchmod(f.fileno(),st.st_mode&0o777)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name,p)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+def unbound_text(old):
+    # Batasi penyesuaian pada profil tunggal seperti instalasi STB ini.
+    sections=re.findall(r"(?m)^([a-z-]+):[ \t]*(?:#.*)?$",old)
+    require(sections==["server","forward-zone"],"Struktur Unbound berbeda. Konfigurasi khusus dipertahankan.")
+    first,second=re.split(r"(?m)^forward-zone:[ \t]*(?:#.*)?$",old)
+    require(re.search(r'(?m)^\s*name:\s*"?\."?\s*(?:#.*)?$',second),"Zona forward utama tidak ditemukan.")
+    for line in second.splitlines():
+        require(not line.strip() or line.lstrip().startswith("#") or
+                line.strip().split(":")[0] in ("name","forward-addr","forward-tls-upstream","forward-first"),
+                "Zona forward khusus tidak ditimpa.")
+    require(not re.search(r"(?m)^\s*(?:include|include-toplevel|domain-insecure|trust-anchor|trust-anchor-file|trusted-keys-file):",first),
+            "Ada aturan DNSSEC atau include khusus. Periksa manual.")
+    keep=[]
+    for line in first.splitlines():
+        key=line.strip().split(":",1)[0]
+        if key not in RULES: keep.append(line)
+    lines=["    "+k+": "+v for k,v in RULES.items()]
+    out="\n".join(keep).rstrip()+"\n"+"\n".join(lines)+"\n\nforward-zone:\n"
+    out+='    name: "."\n    forward-tls-upstream: yes\n    forward-first: no\n'
+    return out+"".join("    forward-addr: "+s+"\n" for s in SERVERS)
+
+def agh_text(old):
+    # Edit hanya dua nilai YAML. Jangan mengganti hash login, filter atau pengaturan klien.
+    doc=yaml.safe_load(old)
+    dns=doc["dns"]
+    require(dns.get("port")==53 and any(x in dns.get("bind_hosts",[]) for x in (IP,"0.0.0.0")),
+            "AdGuard harus sudah mendengarkan di 192.168.18.2:53 atau 0.0.0.0:53.")
+    require(not dns.get("upstream_dns_file"),"AdGuard menggunakan file upstream terpisah. Tidak ditimpa.")
+    if dns.get("upstream_dns")==[LOCAL] and not dns.get("fallback_dns"): return old
+    require(not any(str(v).startswith("[/") for v in dns.get("upstream_dns") or []),
+            "Aturan khusus per domain ditemukan. Tidak ditimpa.")
+    node=next(n for k,n in yaml.compose(old).value if k.value=="dns")
+    edits=[]
+    for key,value in node.value:
+        if key.value not in ("upstream_dns","fallback_dns"): continue
+        require(isinstance(value,yaml.SequenceNode),"Format daftar upstream berbeda.")
+        new='["'+LOCAL+'"]' if key.value=="upstream_dns" else '[]'
+        a,b=value.start_mark.index,value.end_mark.index
+        before=old[:a].rstrip(" \t\r\n")
+        require(before.endswith(key.value+":"),"Periksa format YAML upstream.")
+        edits.append((len(before),len(old[:b].rstrip(" \t\r\n"))," "+new))
+    for a,b,v in sorted(edits,reverse=True): old=old[:a]+v+old[b:]
+    dns["upstream_dns"]=[LOCAL]
+    if "fallback_dns" in dns: dns["fallback_dns"]=[]
+    require(yaml.safe_load(old)==doc,"Verifikasi YAML AdGuard gagal.")
+    return old
+
+def dig(host,port,name,kind="A"):
+    return run("dig","@"+host,"-p",str(port),name,kind,"+dnssec","+time=4","+tries=1",
+               "+noall","+comments","+answer",timeout=7)
+
+def test_local():
+    sockets=run("ss","-H","-lntu","sport = :5335")
+    rows=[s.split() for s in sockets.splitlines()]
+    require({r[0] for r in rows}=={"udp","tcp"} and all(r[4]==LOCAL for r in rows),
+            "Port 5335 tidak terbatas ke localhost TCP dan UDP atau belum aktif.")
+    result=dig("127.0.0.1",5335,"cloudflare.com.")
+    require("status: NOERROR" in result and re.search(r"flags:[^;]*\bad\b",result),
+            "DNSSEC lokal belum memberi flag ad.")
+    require("status: SERVFAIL" in dig("127.0.0.1",5335,"dnssec-failed.org."),
+            "Uji penolakan DNSSEC gagal.")
+    require('"dot"' in dig("127.0.0.1",5335,"proto.on.quad9.net.","TXT"),"Quad9 belum mengonfirmasi DoT.")
+    print("OK | Unbound localhost TCP/UDP 5335, DNSSEC valid dan invalid, Quad9 DoT")
+
+def test_agh():
+    require('"dot"' in dig(IP,53,"proto.on.quad9.net.","TXT"),"DoT melalui AdGuard belum terkonfirmasi.")
+    require("status: NOERROR" in dig(IP,53,"google.com."),"Resolusi AdGuard gagal.")
+    print("OK | AdGuard Home",IP,"port 53 dan Quad9 DoT")
+
+def retry(check):
+    for i in range(4):
+        try: return check()
+        except (ValueError,subprocess.TimeoutExpired):
+            if i==3: raise
+            time.sleep(2)
+
+NET=Path("/etc/network/interfaces")
+MAC="74:51:BA:0F:2E:E1"
+GW="192.168.18.1"
+MACFILE=Path("/sys/class/net/eth0/address")
+
+def make_net(text):
+    # Preserve lo, source, IPv6 and all unrelated stanzas.
+    lines=text.splitlines(keepends=True)
+    starts=[i for i,line in enumerate(lines) if re.match(r"^\s*iface\s+eth0\s+inet\s+",line)]
+    require(len(starts)==1,"Perlu satu profil IPv4 eth0 di /etc/network/interfaces.")
+    start=starts[0]
+    require(lines[start].split() in (["iface","eth0","inet","dhcp"],["iface","eth0","inet","static"]),
+            "Profil eth0 khusus, tidak diubah.")
+    require(any("eth0" in x.split("#")[0].split()[1:] for x in lines if re.match(r"^\s*(auto|allow-hotplug)\s+",x)),
+            "eth0 tidak memiliki auto atau allow-hotplug.")
+    desired=["address "+IP,"netmask 255.255.255.0","gateway "+GW,"dns-nameservers "+IP,"hwaddress ether "+MAC]
+    fields={x.split()[0] for x in desired}
+    stop=start+1
+    keep=[]
+    while stop<len(lines):
+        line=lines[stop]
+        words=line.split("#")[0].split()
+        if words and words[0] in ("iface","auto","mapping","source","source-directory","no-auto-down","no-scripts") or (words and words[0].startswith("allow-")):
+            break
+        if not words or words[0] not in fields:
+            keep.append(line)
+        else:
+            if words[0]=="hwaddress":
+                require(words[-1].upper()==MAC,"MAC tersimpan berbeda. Tidak ditimpa.")
+            if "#" in line:
+                keep.append("#"+line.split("#",1)[1])
+        stop+=1
+    block="iface eth0 inet static\n"+"".join("    "+x+"\n" for x in desired)
+    return "".join(lines[:start])+block+"".join(keep+lines[stop:])
+
+def network():
+    secure(NET)
+    mac=MACFILE.read_text().strip().upper()
+    print("MAC eth0:",mac)
+    require(mac==MAC,"MAC berbeda dari STB 74:51:BA:0F:2E:E1. Tidak ada perubahan.")
+    for file in NET.with_name("interfaces.d").glob("*"):
+        if file.is_file():
+            require(not re.search(r"(?m)^\s*iface\s+eth0\s+inet\s+",file.read_text()),
+                    "Ada profil IPv4 eth0 lain di "+str(file))
+    original=NET.read_text()
+    updated=make_net(original)
+    require(make_net(updated)==updated,"Pemeriksaan profil jaringan gagal.")
+    addr=json.loads(run("ip","-j","-4","addr","show","dev","eth0"))
+    active=any(a.get("local")==IP and a.get("prefixlen")==24 for link in addr for a in link["addr_info"])
+    route=json.loads(run("ip","-j","-4","route","show","default","dev","eth0"))
+    gateway=any(r.get("gateway")==GW for r in route)
+    print("eth0 | IP aktif sesuai:",active,"| Gateway sesuai:",gateway,"| Profil tersimpan sesuai:",original==updated)
+    return original,updated,active,gateway
+
+def write_net(before,after,backup):
+    if before==after: return
+    require(NET.read_text()==before,"Profil berubah saat diperiksa.")
+    shutil.copy2(NET,backup/"interfaces")
+    try:
+        atomic(NET,after.encode(),NET)
+        require(NET.read_text()==after,"Gagal menyimpan profil jaringan.")
+    except BaseException:
+        atomic(NET,before.encode(),backup/"interfaces")
+        raise
+    print("Profil eth0 disimpan. Berlaku setelah reboot manual. SSH tidak direstart.")
+    print("Cadangan jaringan:",backup/"interfaces")
+
+
+def resolvers_now():
+    return re.findall(r"(?m)^\s*nameserver\s+(\S+)",Path("/etc/resolv.conf").read_text())
+
+def active_dns():
+    return run("nmcli","-g","IP4.DNS","device","show","eth0").splitlines()
+
+def test_before():
+    # DNSSEC dan DoT diuji setelah konfigurasi. Tahap awal hanya perlu jawaban IPv4.
+    out=run("dig","@"+IP,"google.com.","A","+short","+time=3","+tries=2")
+    require(re.search(r"(?m)^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$",out),
+            "AdGuard belum menjawab pada "+IP+". DNS eth0 tidak diubah.")
+    print("OK | AdGuard menjawab di "+IP+":53")
+
+def test_system():
+    require(active_dns()==[IP],"DNS IPv4 eth0 belum sesuai.")
+    require(resolvers_now()==[IP],"Periksa /etc/resolv.conf. Pengelola DNS lain mungkin aktif.")
+    result=run("dig","google.com.","A","+time=3","+tries=1")
+    require("status: NOERROR" in result and "SERVER: "+IP+"#53" in result
+            and re.search(r"(?m)^google\.com\.\s+\d+\s+IN\s+A\s+",result),
+            "Resolver sistem tidak menjawab melalui "+IP)
+    print("OK | DNS sistem dan eth0 menggunakan "+IP)
+
+def set_dns(values,ignore):
+    run("nmcli","device","modify","eth0","ipv4.dns",",".join(values),
+        "ipv4.ignore-auto-dns",ignore)
+
+def profile():
+    name=run("nmcli","-g","GENERAL.CONNECTION","device","show","eth0")
+    print("Profil aktif:",name)
+    require(name=="Ifupdown (eth0)","Profil aktif berbeda. Skrip ini untuk Ifupdown (eth0).")
+    return run("nmcli","-g","GENERAL.CON-UUID","device","show","eth0")
+
+def snapshot_dns(uuid):
+    ignore=run("nmcli","-g","ipv4.ignore-auto-dns","connection","show","uuid",uuid)
+    require(ignore in ("yes","no"),"Tidak dapat membaca profil DNS semula.")
+    saved=run("nmcli","-g","ipv4.dns","connection","show","uuid",uuid)
+    return dict(uuid=uuid,ignore=ignore,saved=saved.replace(","," ").split(),active=active_dns())
+
+def restore_dns(state):
+    require(profile()==state["uuid"],"Profil aktif berubah selama proses")
+    set_dns(state["saved"],state["ignore"])
+    if active_dns()!=state["active"]:
+        # Pulihkan alamat efektif jika ada perubahan sementara sebelum pemanggilan.
+        set_dns(state["active"],"yes")
+    require(active_dns()==state["active"],"DNS eth0 lama belum kembali")
+    print("OK | DNS eth0 dipulihkan")
+
+
+def main():
+    require(sys.argv[1:] in ([],["--cek"],["--jaringan"]),"Gunakan sudo bash DNS-STB.sh [--cek | --jaringan]")
+    check=sys.argv[1:]==["--cek"]
+    lock=os.open("/run/dns-stb.lock",os.O_CREAT|os.O_NOFOLLOW|os.O_RDWR,0o600)
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    before,after,active,gateway=network()
+    if sys.argv[1:]==["--jaringan"]:
+        run("systemctl","is-active","AdGuardHome")
+        require("status: NOERROR" in dig(IP if active else "127.0.0.1",53,"google.com."),"DNS lokal harus berfungsi sebelum menyimpan profil.")
+        if not active:
+            secure(A)
+            require("0.0.0.0" in yaml.safe_load(A.read_text())["dns"]["bind_hosts"],"AdGuard perlu mendengarkan pada IP baru. Periksa bind_hosts.")
+        require(gateway,"Gateway LAN aktif harus 192.168.18.1.")
+        if not active:
+            require(shutil.which("arping"),"IP berbeda. Perlu paket iputils-arping untuk mengecek konflik.")
+            run("arping","-D","-I","eth0","-c","3","-w","5",IP)
+        if before!=after:
+            write_net(before,after,Path(tempfile.mkdtemp(prefix="dns-stb-",dir="/root")))
+        else: print("Profil sudah sesuai.")
+        if not active: print("Setelah reboot, masuk ke 192.168.18.2 lalu jalankan mode lengkap.")
+        return
+    require(active and gateway,"Cek IP/gateway. Untuk fresh install gunakan --jaringan setelah memastikan IP .2 dicadangkan.")
+    for tool in ("nmcli","dig","ss","ip","systemctl","unbound-checkconf","runuser"):
+        require(shutil.which(tool),"Program belum tersedia: "+tool)
+    for p in (U,A): secure(p)
+    for unit in ("unbound","AdGuardHome"): run("systemctl","is-active",unit)
+    uuid=profile()
+    test_before()
+    run("unbound-checkconf")
+    require(KEY.is_file() and not KEY.is_symlink() and KEY.stat().st_size and CA.is_file(),"Periksa root.key dan sertifikat CA.")
+    for p in (KEY,KEY.parent): run("runuser","-u","unbound","--","test","-w",str(p))
+    anchors=run("unbound-checkconf","-o","auto-trust-anchor-file")
+    require(anchors in ("",str(KEY)),"Trust anchor lain terdeteksi.")
+    require("validator" in run("unbound-checkconf","-o","module-config").split(),"Modul validator tidak aktif.")
+    require(run("unbound-checkconf","-o","val-permissive-mode")=="no","Validasi permisif terdeteksi.")
+    resolvers=resolvers_now()
+    print("DNS sistem awal:",", ".join(resolvers))
+    change_dns=active_dns()!=[IP] or resolvers!=[IP]
+    old=U.read_text()
+    new=unbound_text(old)
+    current=A.read_text()
+    adjust=agh_text(current)!=current
+    if check:
+        print("Upstream AdGuard sesuai:",not adjust,"| Trust anchor:",anchors or "belum disetel")
+        test_local()
+        test_agh()
+        test_system()
+        require(before==after and resolvers==[IP] and not adjust and anchors==str(KEY),"Profil DNS belum sepenuhnya sesuai.")
+        return
+    def settings(text):
+        items=[]
+        for line in text.splitlines():
+            if not line.strip() or line.strip().startswith("#"): continue
+            k,_,v=line.strip().partition(":")
+            if k=="forward-first" and v.strip()=="no": continue
+            items.append((k,v.strip().strip('"')))
+        return sorted(items)
+    if settings(old)==settings(new) and anchors==str(KEY): new=old
+    if old==new and not adjust and before==after and not change_dns:
+        test_local()
+        test_agh()
+        test_system()
+        print("Sudah sesuai. Tidak perlu restart.")
+        return
+    backup=Path(tempfile.mkdtemp(prefix="dns-stb-",dir="/root"))
+    print("Cadangan privat:",backup)
+    shutil.copy2(U,backup/U.name)
+    shutil.copy2(KEY,backup/"root.key")
+    shutil.copy2(A,backup/A.name)
+    switched=False
+    if change_dns:
+        saved_dns=snapshot_dns(uuid)
+        (backup/"dns-eth0.json").write_text(json.dumps(saved_dns,indent=2))
+    changed=stopped=edited=False
+    def interrupt(*args): raise InterruptedError("Proses dihentikan")
+    for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT): signal.signal(sig,interrupt)
+    try:
+        if change_dns:
+            require(profile()==uuid,"Profil jaringan berganti")
+            switched=True
+            set_dns([IP],"yes")
+            retry(test_system)
+        write_net(before,after,backup)
+        if new!=old:
+            require(U.read_text()==old,"Konfigurasi Unbound berubah saat dibaca.")
+            changed=True
+            atomic(U,new.encode(),U)
+            run("unbound-checkconf")
+            require(run("unbound-checkconf","-o","auto-trust-anchor-file")==str(KEY),"File konfigurasi tidak aktif.")
+            run("systemctl","restart","unbound",timeout=65)
+        retry(test_local)
+        if adjust:
+            stopped=True
+            run("systemctl","stop","AdGuardHome",timeout=65)
+            secure(A)
+            shutil.copy2(A,backup/A.name)
+            content=agh_text(A.read_text())
+            edited=True
+            atomic(A,content.encode(),A)
+            run("systemctl","start","AdGuardHome",timeout=65)
+        retry(test_agh)
+        retry(test_system)
+        require(NET.read_text()==after,"Profil eth0 berubah selama pengujian.")
+        if before!=after: print("Sesudah reboot manual, jalankan bash DNS-STB.sh --cek")
+        print("BERHASIL | Pengujian DNS selesai.")
+    except BaseException:
+        for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT): signal.signal(sig,signal.SIG_IGN)
+        print("Tes gagal. Memulihkan konfigurasi lama.")
+        failures=[]
+        if (backup/"interfaces").exists():
+            try:
+                if NET.read_text()==after: atomic(NET,before.encode(),backup/"interfaces")
+                elif NET.read_text()!=before: failures.append("interfaces berubah di luar skrip")
+            except Exception: failures.append("eth0")
+        if changed:
+            try:
+                atomic(U,(backup/U.name).read_bytes(),backup/U.name)
+                run("unbound-checkconf")
+                run("systemctl","restart","unbound",timeout=65)
+            except Exception: failures.append("unbound")
+        if stopped:
+            try:
+                if edited:
+                    run("systemctl","stop","AdGuardHome",timeout=65)
+                    atomic(A,(backup/A.name).read_bytes(),backup/A.name)
+            except Exception: failures.append("konfigurasi AdGuard")
+            finally:
+                try: run("systemctl","start","AdGuardHome",timeout=65)
+                except Exception: failures.append("AdGuardHome")
+        if switched:
+            try: restore_dns(saved_dns)
+            except Exception: failures.append("DNS aktif eth0")
+        if failures: print("PERIKSA MANUAL:",failures,"cadangan:",backup)
+        else: print("Konfigurasi sebelumnya dipulihkan. Periksa DNS dengan dig @"+IP+" google.com")
+        raise
+
+if __name__=="__main__":
+    try: main()
+    except yaml.YAMLError: sys.exit("Format YAML AdGuard tidak valid.")
+    except BlockingIOError: sys.exit("DNS-STB lain sedang berjalan.")
+    except (ValueError,OSError,subprocess.TimeoutExpired) as exc: sys.exit(str(exc))
+    except Exception as exc: sys.exit("Periksa struktur konfigurasi: "+type(exc).__name__)
+PY
