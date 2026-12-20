@@ -1,251 +1,29 @@
 import telebot
 import requests
 import os
-import io
 import shutil
-import tempfile
 import subprocess
 import re
 import psutil
 import time
 import threading
 import ipaddress
+import json
 
-BOT_TOKEN = "Hayook Di Isi"
+BOT_TOKEN = "hayuuk isi"
 MY_CHAT_ID = "509387708"
 bot = telebot.TeleBot(BOT_TOKEN)
 
 # ==============================================================================
-# Isi Script Cleanup.sh yang Terintegrasi (Murni 5 Jam, Tanpa Batas Jumlah File)
+# Pengaturan /deepclean dan /speedtest
 # ==============================================================================
-CLEANUP_SCRIPT_CONTENT = r"""#!/bin/bash
+DEEPCLEAN_TIMEOUT_JALAN = 900
+SPEEDTEST_TIMEOUT = 180
+SUDO = [] if os.geteuid() == 0 else ["sudo", "-n"]
 
-# ==============================================================================
-# Script Pembersihan Menyeluruh, Auto-Cron 5 Jam & Refresh Nginx (Armbian STB HG680P)
-# Terintegrasi: n8n Safe UI, Purge Compiler, MOCP Safe, AdGuard Clean, Nginx
-# ==============================================================================
-
-if [ "$EUID" -ne 0 ]; then
-  echo "[-] Harap jalankan script ini sebagai root (gunakan: sudo bash $0)"
-  exit 1
-fi
-
-SCRIPT_PATH="/root/cleanup.sh"
-MODE="${1:-full}"
-
-CLEAN_DIRS=(
-  "/root/n8n/downloads"
-  "/home/node/downloads"
-  "/home/dadi/.n8n/binaryData"
-  "/home/dadi/Downloads"
-  "/var/www/n8n/downloads"
-  "/root/.n8n/binaryData"
-  "/root/Downloads"
-)
-
-WEB_DIRS=(
-  "/root/website"
-  "/home/armbian/website"
-  "/home/dadi/website"
-)
-
-clean_n8n_files() {
-  local FORCE_ALL="${1:-false}"
-  for d in "${CLEAN_DIRS[@]}"; do
-    # Lewati symlink agar tidak menghapus folder yang sama dua kali
-    if [ -d "$d" ] && [ ! -L "$d" ]; then
-      if [ "$FORCE_ALL" = "true" ]; then
-        # Mode paksa (--all): Hapus semua file detik ini juga
-        find "$d" -mindepth 1 -delete 2>/dev/null || true
-      else
-        # Mode reguler (5 jam): Hapus file yang umurnya > 5 jam (300 menit) + subfolder kosong
-        find "$d" -type f -mmin +300 -delete 2>/dev/null || true
-        find "$d" -mindepth 1 -type d -empty -delete 2>/dev/null || true
-      fi
-    fi
-  done
-}
-
-refresh_nginx_web() {
-  if command -v nginx >/dev/null 2>&1; then
-    echo "[+] Memperbarui izin akses folder website & memuat ulang Nginx..."
-    chmod 711 /root 2>/dev/null || true
-    for w in "${WEB_DIRS[@]}"; do
-      if [ -d "$w" ]; then
-        OWNER_USER=$(stat -c '%U' "$(dirname "$w")")
-        chmod o+x "$(dirname "$w")" 2>/dev/null || true
-        chown -R "$OWNER_USER":www-data "$w"
-        find "$w" -type d -exec chmod 2755 {} +
-        find "$w" -type f -exec chmod 644 {} +
-      fi
-    done
-
-    if nginx -t >/dev/null 2>&1; then
-      systemctl reload nginx
-      echo "[+] Berhasil! Izin file website diperbarui & Nginx telah di-reload."
-    else
-      echo "[-] Peringatan: Konfigurasi Nginx bermasalah, reload dibatalkan!"
-      nginx -t
-    fi
-  fi
-}
-
-# ------------------------------------------------------------------------------
-# MODE CEPAT (Dipanggil lewat perintah 'refresh-web'): Hanya Refresh Nginx
-# ------------------------------------------------------------------------------
-if [ "$MODE" = "--web-only" ]; then
-  refresh_nginx_web
-  exit 0
-fi
-
-# ------------------------------------------------------------------------------
-# MODE PENUH (Saat dijalankan manual atau otomatis setiap 5 jam)
-# ------------------------------------------------------------------------------
-
-CURRENT_SCRIPT="$(readlink -f "$0")"
-if [ "$CURRENT_SCRIPT" != "$SCRIPT_PATH" ]; then
-  cp -f "$CURRENT_SCRIPT" "$SCRIPT_PATH"
-  chmod +x "$SCRIPT_PATH"
-  echo "[+] Menyalin script secara permanen ke $SCRIPT_PATH..."
-fi
-
-cat << 'EOS' > /usr/local/bin/refresh-web
-#!/bin/bash
-sudo /bin/bash /root/cleanup.sh --web-only
-EOS
-chmod +x /usr/local/bin/refresh-web
-
-cat << 'EOS' > /usr/local/bin/clean-stb
-#!/bin/bash
-sudo /bin/bash /root/cleanup.sh "$@"
-EOS
-chmod +x /usr/local/bin/clean-stb
-
-# Hapus file cron lama yang duplikat agar tidak bentrok
-rm -f /etc/cron.d/n8n-cleaner /etc/cron.d/n8n-download-limiter /etc/cron.daily/n8n-cleaner /usr/local/bin/n8n-cleaner.sh /usr/local/bin/limit-downloads /root/refresh.sh 2>/dev/null || true
-
-# 1. Fitur Otomatisasi Cron (Murni setiap 5 jam, TANPA batasan jumlah file)
-echo "[+] Memperbarui jadwal otomatis di Cron (Setiap 5 Jam, Tanpa Batas Jumlah File)..."
-(
-  crontab -l 2>/dev/null | grep -v "$SCRIPT_PATH" || true
-  echo "0 */5 * * * /bin/bash $SCRIPT_PATH >/dev/null 2>&1"
-) | crontab -
-echo "[+] Berhasil! Pembersihan otomatis tiap 5 jam telah aktif."
-
-echo "[+] Memulai pembersihan menyeluruh sistem Armbian..."
-echo "--------------------------------------------------"
-echo "Kapasitas SEBELUM pembersihan:"
-df -h / | awk 'NR==2 {print "Terpakai: " $3 " dari " $2 " (" $5 ") - Sisa: " $4}'
-echo "--------------------------------------------------"
-
-# 2. Pastikan Swap kembali ke ukuran ideal 1GB (1024MB) jika masih 1.5GB sisa instalasi
-if [ -f /swapfile ]; then
-  SWAP_MB=$(du -m /swapfile | cut -f1)
-  if [ "$SWAP_MB" -gt 1100 ]; then
-    echo "[+] Mengecilkan /swapfile dari ${SWAP_MB}MB kembali ke default 1024MB (1GB)..."
-    swapoff /swapfile 2>/dev/null || true
-    rm -f /swapfile
-    dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
-    chmod 600 /swapfile
-    mkswap /swapfile >/dev/null 2>&1
-    swapon /swapfile
-  fi
-fi
-
-# 3. Membersihkan file unduhan / binary tersimpan n8n
-if [ "$MODE" = "--all" ]; then
-  echo "[+] Menghapus SEMUA file unduhan & binary tersimpan n8n (Mode Paksa)..."
-  clean_n8n_files "true"
-else
-  echo "[+] Menghapus file unduhan & binary tersimpan n8n yang berumur > 5 jam..."
-  clean_n8n_files "false"
-fi
-
-# 4. Hapus paket kompilator (build-essential ~200MB) HANYA jika n8n sudah terinstal
-if command -v n8n >/dev/null 2>&1; then
-  if dpkg -l | grep -qE "^ii\s+build-essential"; then
-    echo "[+] n8n sudah terinstal! Menghapus build-essential (gcc/g++) untuk hemat ~200MB..."
-    apt-get remove --purge -y build-essential g++ gcc dpkg-dev >/dev/null 2>&1 || true
-  fi
-fi
-
-# 5. Membersihkan cache package APT, file .deb sisa, dan orphan packages
-echo "[+] Membersihkan cache APT, paket sisa, dan konfigurasi usang (rc)..."
-apt-get autoremove --purge -y >/dev/null 2>&1 || true
-dpkg -l | awk '/^rc/ {print $2}' | xargs -r dpkg --purge >/dev/null 2>&1 || true
-apt-get autoclean -y >/dev/null 2>&1 || true
-apt-get clean -y >/dev/null 2>&1 || true
-rm -rf /var/lib/apt/lists/*
-
-# 6. Membersihkan cache NPM secara langsung
-echo "[+] Membersihkan cache NPM (root & semua user)..."
-rm -rf /root/.npm /home/*/.npm /root/.node-gyp /home/*/.node-gyp 2>/dev/null || true
-
-# 7. Memangkas log system (Systemd Journal & PostgreSQL log lama)
-echo "[+] Memangkas log systemd-journal & log sistem..."
-journalctl --vacuum-time=1d --vacuum-size=5M 2>/dev/null || true
-find /var/log -type f \( -name "*.gz" -o -name "*.1" -o -name "*.old" \) -delete 2>/dev/null || true
-truncate -s 0 /var/log/postgresql/*.log 2>/dev/null || true
-truncate -s 0 /var/log/nginx/*.log 2>/dev/null || true
-
-# 8. Membersihkan file temporary di /tmp dan /var/tmp (Aman untuk server MOCP)
-echo "[+] Membersihkan file temporary (/tmp dan /var/tmp) tanpa memutus MOCP..."
-find /tmp -mindepth 1 -maxdepth 1 ! -name 'moc*' ! -name 'systemd-private*' -exec rm -rf {} + 2>/dev/null || true
-find /var/tmp -mindepth 1 -maxdepth 1 ! -name 'systemd-private*' -exec rm -rf {} + 2>/dev/null || true
-
-# 9. Membersihkan Query Log, Statistik, & Cache AdGuard Home secara Total (File-based)
-if systemctl is-active --quiet AdGuardHome; then
-  echo "[+] Membersihkan Query Log, Statistik, dan Cache AdGuard Home..."
-  systemctl stop AdGuardHome
-  rm -f /opt/AdGuardHome/data/querylog.json* 2>/dev/null || true
-  rm -f /opt/AdGuardHome/data/stats.db 2>/dev/null || true
-  rm -f /opt/AdGuardHome/data/cache.db 2>/dev/null || true
-  systemctl start AdGuardHome
-  echo "[+] Selesai! Statistik AdGuard Home telah di-reset ke 0."
-fi
-
-# 10. Membersihkan PM2 log (untuk root dan untuk user biasa seperti dadi)
-if command -v pm2 &> /dev/null; then
-  echo "[+] Membersihkan log PM2 (root & user n8n)..."
-  pm2 flush > /dev/null 2>&1 || true
-  find /root/.pm2/logs -type f -name "*.log" -exec truncate -s 0 {} + 2>/dev/null || true
-  for u in /home/*; do
-    USERNAME=$(basename "$u")
-    if [ -d "$u/.pm2" ]; then
-      su - "$USERNAME" -c "pm2 flush >/dev/null 2>&1" || true
-      find "$u/.pm2/logs" -type f -name "*.log" -exec truncate -s 0 {} + 2>/dev/null || true
-    fi
-  done
-fi
-
-# 11. Refresh Izin Akses Website & Reload Nginx
-refresh_nginx_web
-
-# 12. Membersihkan cache user lokal TANPA menghapus cache UI n8n (.cache/n8n)
-echo "[+] Membersihkan cache user lokal (aman untuk UI n8n)..."
-find /root/.cache -mindepth 1 -maxdepth 1 ! -name 'n8n' -exec rm -rf {} + 2>/dev/null || true
-for u in /home/*; do
-  if [ -d "$u/.cache" ]; then
-    find "$u/.cache" -mindepth 1 -maxdepth 1 ! -name 'n8n' -exec rm -rf {} + 2>/dev/null || true
-  fi
-done
-
-# 13. Menyegarkan RAM Cache
-echo "[+] Menyegarkan cache RAM sistem..."
-sync && echo 3 > /proc/sys/vm/drop_caches
-
-echo "--------------------------------------------------"
-echo "Kapasitas SESUDAH pembersihan:"
-df -h / | awk 'NR==2 {print "Terpakai: " $3 " dari " $2 " (" $5 ") - Sisa: " $4}'
-echo "--------------------------------------------------"
-echo "Status RAM & Swap Saat Ini:"
-free -h
-echo "--------------------------------------------------"
-echo "[+] PEMBERSIHAN & REFRESH NGINX SELESAI!"
-echo "[+] Jadwal otomatis: Tiap 5 jam (Tanpa batas jumlah file)."
-echo "[+] Perintah cepat : 'clean-stb' (bersih >5 jam) | 'clean-stb --all' (sapu bersih semua) | 'refresh-web'."
-echo "--------------------------------------------------"
-"""
+# Satu pekerjaan berat dalam satu waktu (STB hanya 1 GB RAM, dan speedtest
+# akan tidak akurat kalau berjalan bersamaan dengan pembersihan).
+kerja_lock = threading.Lock()
 
 try:
     bot.delete_webhook()
@@ -253,9 +31,9 @@ try:
         telebot.types.BotCommand("ipaddress", "IP"),
         telebot.types.BotCommand("status", "Status"),
         telebot.types.BotCommand("devices", "Devices"),
-        telebot.types.BotCommand("clean", "Pembersihan menyeluruh"),
+        telebot.types.BotCommand("speedtest", "Tes kecepatan internet"),
+        telebot.types.BotCommand("deepclean", "Pembersihan mendalam"),
         telebot.types.BotCommand("restartservices", "Restart smbd & cups"),
-        telebot.types.BotCommand("denah", "Diagram radar lokasi strategis"),
     ])
 except Exception as e:
     print(f"Peringatan koneksi: {e}")
@@ -461,196 +239,157 @@ def get_uptime():
     return f"{int(days)}d {int(hours)}h {int(minutes)}m {int(seconds)}s"
 
 # ==============================================================================
-# DENAH — Diagram Radar Lokasi Strategis (memanggil /usr/local/bin/denah)
-# Pemakaian: /denah <koordinat> [radius] [--sumber osm|auto|gemini]
-#            /run sudo denah "<koordinat>" [radius]   (sama saja)
-# Hasil (preview + PNG 4K + keterangan TXT) dikirim ke Telegram.
-# Denah tetap bisa dijalankan mandiri lewat terminal; bot hanya memanggilnya.
+# Pembantu kirim hasil perintah (blok kode, dipotong, aman dari backtick)
 # ==============================================================================
-DENAH_BIN = "/usr/local/bin/denah"
-DENAH_TIMEOUT = 900
-DENAH_RADIUS_MAKS = 20.0
-DENAH_PNG_NAME = "diagram_radar_lokasi_strategis.png"
-DENAH_TXT_NAME = "keterangan_lokasi_strategis.txt"
-denah_lock = threading.Lock()
-
-DENAH_BANTUAN = (
-    "Format Denah:\n"
-    '/run sudo denah "6°23\'22.8"S 106°44\'21.8"E" 4\n'
-    "/denah -6.389667 106.739389 4\n\n"
-    "Radius (km) opsional, default 4, maksimal 20.\n"
-    "Opsi: --sumber osm | auto | gemini"
-)
-
-def denah_normalisasi(teks):
-    t = teks or ""
-    t = re.sub(r"[—–]+(?=[A-Za-z])", "--", t)  # autokoreksi HP: — menjadi --
-    t = t.replace("“", '"').replace("”", '"').replace("″", '"')
-    t = t.replace("‘", "'").replace("’", "'").replace("′", "'")
-    return t.strip()
-
-def denah_dari_run(teks):
-    """Jika pesan berbentuk '/run [sudo] denah ...' kembalikan argumennya, selain itu None."""
-    t = (teks or "").strip()
-    m = re.match(r"^/run(?:@\w+)?\s+(.*)$", t, re.I | re.S)
-    if not m:
-        return None
-    m2 = re.match(r"^(?:sudo\s+)?denah(?:\s+(.*))?$", m.group(1).strip(), re.I | re.S)
-    if not m2:
-        return None
-    return (m2.group(1) or "").strip()
-
-def denah_parse_args(rest):
-    """Kembalikan (koordinat, radius_atau_None, sumber_atau_None). Raise ValueError jika salah."""
-    t = denah_normalisasi(rest)
-    sumber = None
-    m = re.search(r"--sumber[\s=]+(osm|auto|gemini)\b", t, re.I)
-    if m:
-        sumber = m.group(1).lower()
-        t = (t[:m.start()] + " " + t[m.end():]).strip()
-    if not t:
-        raise ValueError("Koordinat belum diisi.")
-    if t[:1] in ("\"", "'"):  # kutip pembungkus di awal
-        t = t[1:].strip()
-    if not t:
-        raise ValueError("Koordinat belum diisi.")
-
-    radius = None
-    if "°" in t:
-        hem = list(re.finditer(r"(?:LU|LS|BT|BB|[NSEW])(?![A-Za-z])", t, re.I))
-        koor = t
-        if len(hem) >= 2:
-            akhir = hem[-1]
-            tail = t[akhir.end():]
-            if "°" not in tail:
-                koor = t[:akhir.end()]
-                r = re.search(r"\d+(?:[.,]\d+)?", tail)
-                if r:
-                    radius = r.group(0)
-    else:
-        nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", t)
-        if len(nums) < 2:
-            raise ValueError("Koordinat tidak dikenali.")
-        koor = f"{nums[0].replace(',', '.')},{nums[1].replace(',', '.')}"
-        if len(nums) >= 3:
-            radius = nums[2]
-
-    if radius is not None:
-        try:
-            nilai = float(radius.replace(",", "."))
-        except ValueError:
-            raise ValueError("Radius tidak valid.")
-        if nilai <= 0 or nilai > DENAH_RADIUS_MAKS:
-            raise ValueError(f"Radius harus lebih dari 0 dan maksimal {DENAH_RADIUS_MAKS:g} km.")
-        radius = radius.replace(",", ".")
-    return koor.strip(), radius, sumber
-
-def denah_preview_jpeg(png_path):
-    """Preview ringan untuk dilihat langsung di chat (butuh Pillow; jika tidak ada, dilewati)."""
+def kirim_blok(chat_id, judul, teks):
+    teks = (teks or "").strip() or "(tidak ada output)"
+    teks = teks.replace("```", "'''")
+    if len(teks) > 3800:
+        teks = "... (bagian awal dipotong)\n" + teks[-3800:]
     try:
-        from PIL import Image
-        Image.MAX_IMAGE_PIXELS = None
-        with Image.open(png_path) as im:
-            im = im.convert("RGB")
-            im.thumbnail((1800, 1800))
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=88)
-            buf.seek(0)
-            buf.name = "preview.jpg"
-            return buf
+        bot.send_message(chat_id, f"{judul}\n```{teks}```", parse_mode="Markdown")
     except Exception:
-        return None
+        bot.send_message(chat_id, f"{judul}\n{teks}")
 
-def denah_worker(chat_id, koor, radius, sumber):
-    tmp = tempfile.mkdtemp(prefix="denah_tg_")
+def ekor(teks, baris=15):
+    return "\n".join((teks or "").strip().splitlines()[-baris:])
+
+# ==============================================================================
+# /speedtest  (memakai Ookla 'speedtest' yang dipasang installer Speedtest)
+# ==============================================================================
+def format_speedtest(data):
+    mbps = lambda b: b * 8 / 1_000_000
+    server = data.get("server", {}) or {}
+    lokasi = ", ".join(x for x in (server.get("name"), server.get("location")) if x) or "-"
+    baris = [
+        "⚡ Hasil Speedtest",
+        f"⬇️ Download : {mbps(data['download']['bandwidth']):.2f} Mbps",
+        f"⬆️ Upload   : {mbps(data['upload']['bandwidth']):.2f} Mbps",
+        f"📶 Ping     : {data['ping']['latency']:.1f} ms (jitter {data['ping'].get('jitter', 0):.1f} ms)",
+    ]
+    if data.get("packetLoss") is not None:
+        baris.append(f"📉 Packet loss : {data['packetLoss']:.1f}%")
+    baris.append(f"🏢 ISP      : {data.get('isp', '-')}")
+    baris.append(f"🌐 Server   : {lokasi}")
+    url = (data.get("result") or {}).get("url")
+    if url:
+        baris.append(f"🔗 {url}")
+    return "\n".join(baris)
+
+def speedtest_worker(chat_id, binary):
     try:
-        cmd = [] if os.geteuid() == 0 else ["sudo"]
-        cmd += [DENAH_BIN, "--salin-ke", tmp]
-        if sumber:
-            cmd += ["--sumber", sumber]
-        cmd += ["--", koor]
-        if radius:
-            cmd.append(radius)
-
         try:
             hasil = subprocess.run(
-                cmd, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=DENAH_TIMEOUT,
+                [binary, "--accept-license", "--accept-gdpr", "--format=json"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=SPEEDTEST_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
-            bot.send_message(chat_id, f"❌ Denah melebihi batas waktu ({DENAH_TIMEOUT // 60} menit) dan dihentikan.")
+            bot.send_message(chat_id, f"❌ Speedtest melebihi batas waktu ({SPEEDTEST_TIMEOUT} detik) dan dihentikan.")
             return
-
         out = (hasil.stdout or "") + (hasil.stderr or "")
-        png = os.path.join(tmp, DENAH_PNG_NAME)
-        txt = os.path.join(tmp, DENAH_TXT_NAME)
-
-        if hasil.returncode != 0 or not os.path.isfile(png):
-            ekor = out.strip()[-3500:] or "(tidak ada output)"
-            bot.send_message(chat_id, f"❌ Denah gagal (exit {hasil.returncode}):\n{ekor}")
-            return
-
-        kaw = re.search(r"^Kawasan:\s*(.*)$", out, re.M)
-        kawasan = kaw.group(1).strip() if kaw else "-"
-        ringkas = f"🗺️ Diagram Radar Lokasi Strategis\n📍 {koor}\n🏘️ {kawasan}"
-        if radius:
-            ringkas += f"\n📏 Radius {radius} km"
-
-        prev = denah_preview_jpeg(png)
-        if prev:
-            bot.send_photo(chat_id, prev, caption=ringkas[:1000], timeout=120)
-        with open(png, "rb") as f:
-            bot.send_document(chat_id, f, caption="PNG 4K (kualitas penuh)", timeout=300)
-
-        if os.path.isfile(txt):
-            with open(txt, "r", encoding="utf-8") as f:
-                isi = f.read()
-            if len(isi) <= 3900:
-                bot.send_message(chat_id, isi)
-            with open(txt, "rb") as f:
-                bot.send_document(chat_id, f, caption="Keterangan lokasi strategis (TXT)", timeout=120)
-
-        if "gagal dikirim" in out:
-            bot.send_message(chat_id, "⚠️ Hasil terkirim ke Telegram, tetapi gagal disalin ke 192.168.18.2 (IDM).")
+        data = None
+        for baris in reversed((hasil.stdout or "").strip().splitlines()):
+            if baris.strip().startswith("{"):
+                try:
+                    data = json.loads(baris)
+                    break
+                except ValueError:
+                    continue
+        if data and "download" in data and "upload" in data and "ping" in data:
+            try:
+                bot.send_message(chat_id, format_speedtest(data))
+                return
+            except Exception:
+                pass
+        kirim_blok(chat_id, f"❌ Speedtest gagal (kode {hasil.returncode}):", ekor(out, 20))
     except Exception as e:
         try:
             bot.send_message(chat_id, f"❌ Terjadi kesalahan: {e}")
         except Exception:
             pass
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        denah_lock.release()
+        kerja_lock.release()
 
-def denah_mulai(message, rest):
+@bot.message_handler(commands=["speedtest", "Speedtest", "SpeedTest"])
+def execute_speedtest(message):
     if str(message.chat.id) != MY_CHAT_ID:
         bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
         return
-    if not os.path.exists(DENAH_BIN):
-        bot.reply_to(message, "❌ Perintah 'denah' belum terpasang di STB. Jalankan dulu install.sh Denah.")
+    binary = shutil.which("speedtest")
+    if not binary:
+        bot.reply_to(message, "❌ Perintah 'speedtest' belum terpasang di STB. Jalankan dulu installer Speedtest.")
+        return
+    if not kerja_lock.acquire(blocking=False):
+        bot.reply_to(message, "⏳ Masih ada pekerjaan lain yang berjalan (deepclean atau speedtest). Tunggu sampai selesai.")
+        return
+    bot.reply_to(message, "⚡ Speedtest berjalan, biasanya 30-60 detik...")
+    threading.Thread(target=speedtest_worker, args=(message.chat.id, binary), daemon=True).start()
+
+# /deepclean menggunakan kode lokal yang dibundel di akhir file.
+def kirim_deepclean(chat_id, judul, output):
+    # Sisakan ruang untuk judul, termasuk saat ada emoji yang memakai 2 unit UTF-16.
+    teks = output.strip() or "(tanpa keluaran)"
+    bagian = []
+    while teks:
+        batas = min(1850, len(teks))
+        if batas < len(teks):
+            batas = teks.rfind("\n", 0, batas) + 1 or batas
+        bagian.append(teks[:batas])
+        teks = teks[batas:]
+    for i, isi in enumerate(bagian, 1):
+        nomor = f" ({i}/{len(bagian)})" if len(bagian)>1 else ""
+        bot.send_message(chat_id, f"{judul}{nomor}\n{isi}")
+        if i < len(bagian):
+            time.sleep(1.1)
+
+def deepclean_worker(chat_id, simulasi):
+    try:
+        cmd = SUDO + ["/usr/bin/python3", "-IBu", "-"]
+        if simulasi:
+            cmd.append("--simulasi")
+        try:
+            hasil = subprocess.run(cmd, input=DEEPCLEAN_SOURCE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                timeout=DEEPCLEAN_TIMEOUT_JALAN)
+        except subprocess.TimeoutExpired:
+            bot.send_message(chat_id, "⚠️ DeepClean melewati 15 menit. Periksa status DNS dan layanan STB.")
+            return
+        except OSError as exc:
+            bot.send_message(chat_id, f"❌ DeepClean tidak dapat dimulai ({exc.strerror}).")
+            return
+        mode = "Simulasi DeepClean" if simulasi else "DeepClean"
+        if hasil.returncode == 0:
+            judul = "🧪 Simulasi DeepClean selesai, tanpa penghapusan" if simulasi else "✅ DeepClean selesai"
+        elif hasil.returncode == 2:
+            judul = f"⚠️ {mode} tidak lengkap"
+        else:
+            judul = f"❌ {mode} gagal (kode {hasil.returncode})"
+        kirim_deepclean(chat_id, judul, hasil.stdout)
+    except Exception as exc:
+        print("Gagal menyampaikan hasil DeepClean",type(exc).__name__)
+    finally:
+        kerja_lock.release()
+
+@bot.message_handler(commands=["deepclean", "Deepclean", "DeepClean"])
+def execute_deepclean(message):
+    if str(message.chat.id) != MY_CHAT_ID:
+        bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
+        return
+    arg = re.sub(r"^/\w+(?:@\w+)?", "", message.text or "").strip().lower()
+    if arg not in ("", "simulasi", "--simulasi", "sim"):
+        bot.reply_to(message, "Gunakan /deepclean atau /deepclean simulasi.")
+        return
+    if not kerja_lock.acquire(blocking=False):
+        bot.reply_to(message, "⏳ DeepClean atau Speedtest masih berjalan. Tunggu sampai selesai.")
         return
     try:
-        koor, radius, sumber = denah_parse_args(rest)
-    except ValueError as e:
-        bot.reply_to(message, f"⚠️ {e}\n\n{DENAH_BANTUAN}")
-        return
-    if not denah_lock.acquire(blocking=False):
-        bot.reply_to(message, "⏳ Denah sebelumnya masih berjalan. Tunggu sampai selesai (STB hanya 1 GB RAM).")
-        return
-    info_radius = f" (radius {radius} km)" if radius else ""
-    bot.reply_to(message, f"🗺️ Denah diproses untuk {koor}{info_radius}.\n"
-                          "Biasanya 1–5 menit, hasil dikirim otomatis ke sini.")
-    threading.Thread(target=denah_worker, args=(message.chat.id, koor, radius, sumber), daemon=True).start()
-
-# Handler ini sengaja didaftarkan SEBELUM handler /run biasa, sehingga hanya
-# '/run sudo denah ...' yang dicegat; semua perintah /run lainnya tetap normal.
-@bot.message_handler(commands=["run", "Run"], func=lambda m: denah_dari_run(m.text) is not None)
-def run_denah(message):
-    denah_mulai(message, denah_dari_run(message.text))
-
-@bot.message_handler(commands=["denah", "Denah"])
-def cmd_denah(message):
-    rest = re.sub(r"^/denah(?:@\w+)?", "", message.text or "", flags=re.I).strip()
-    denah_mulai(message, rest)
+        bot.reply_to(message, "🧪 Simulasi DeepClean dimulai, tanpa menghapus." if arg else
+                     "🧹 DeepClean dimulai di STB. Hasil akan dikirim otomatis.")
+        threading.Thread(target=deepclean_worker, args=(message.chat.id, bool(arg)), daemon=True).start()
+    except Exception:
+        kerja_lock.release()
+        raise
 
 @bot.message_handler(commands=["start", "Start", "help", "Help"])
 def send_welcome(message):
@@ -660,12 +399,10 @@ def send_welcome(message):
         "➡️ /ipaddress - Detail IP publik server\n"
         "➡️ /devices - Pemindaian perangkat di LAN\n"
         "➡️ /status - Ringkasan lengkap status server\n"
-        "➡️ /run <perintah> - Jalankan perintah terminal\n"
-        "➡️ /clean - Pembersihan (>5 jam), Nginx & cek disk\n"
-        "➡️ /clean all - Sapu bersih semua file unduhan sekarang\n"
-        "➡️ /restartservices - Restart service smbd & cups\n"
-        "➡️ /denah koordinat radius - Diagram radar lokasi strategis\n"
-        "➡️ /run sudo denah koordinat radius - Sama dengan /denah"
+        "➡️ /speedtest - Tes kecepatan internet\n"
+        "➡️ /deepclean - Pembersihan lengkap STB\n"
+        "➡️ /deepclean simulasi - Periksa tanpa menghapus\n"
+        "➡️ /restartservices - Restart service smbd & cups"
     )
     bot.reply_to(message, menu, parse_mode="Markdown")
 
@@ -731,55 +468,6 @@ def execute_shell_command(message):
         
     bot.send_message(message.chat.id, f"💻 *Output Terminal:*\n```{output}```", parse_mode="Markdown")
 
-# /clean [all] (alias lama: /cleancache)
-@bot.message_handler(commands=["clean", "Clean", "cleancache", "CleanCache"])
-def execute_clean_cache(message):
-    if str(message.chat.id) != MY_CHAT_ID:
-        bot.reply_to(message, "⛔ Anda tidak memiliki akses untuk menjalankan perintah ini.")
-        return
-    
-    arg_text = re.sub(r"^/\w+(?:@\w+)?", "", message.text or "").strip().lower()
-    cmd_args = ["sudo", "/bin/bash", "/root/cleanup.sh"]
-    if arg_text in ["all", "--all", "force"]:
-        cmd_args.append("--all")
-        bot.reply_to(message, "⚙️ Memperbarui `/root/cleanup.sh` & menyapu bersih SEMUA file unduhan sekarang...", parse_mode="Markdown")
-    else:
-        bot.reply_to(message, "⚙️ Memperbarui `/root/cleanup.sh` & menjalankan pembersihan menyeluruh (file > 5 jam)...", parse_mode="Markdown")
-    
-    try:
-        # Tulis/update file /root/cleanup.sh secara otomatis via sudo tee
-        subprocess.run(
-            ["sudo", "tee", "/root/cleanup.sh"],
-            input=CLEANUP_SCRIPT_CONTENT,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=True
-        )
-        subprocess.run(["sudo", "chmod", "+x", "/root/cleanup.sh"], check=True)
-        
-        # Jalankan script cleanup.sh
-        output = subprocess.check_output(
-            cmd_args,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=180
-        )
-        if not output.strip():
-            output = "(Perintah berhasil dieksekusi tanpa output)"
-    except subprocess.TimeoutExpired:
-        output = "❌ Error: Proses pembersihan memakan waktu terlalu lama (timeout > 180 detik)."
-    except subprocess.CalledProcessError as e:
-        err_msg = e.output if e.output else e.stderr
-        output = f"❌ Error (Exit Code {e.returncode}):\n{err_msg}"
-    except Exception as e:
-        output = f"❌ Terjadi kesalahan: {e}"
-    
-    if len(output) > 4000:
-        output = output[:4000] + "\n... (output dipotong karena terlalu panjang)"
-        
-    bot.send_message(message.chat.id, f"💻 *Hasil Pembersihan Menyeluruh:*\n```{output}```", parse_mode="Markdown")
-
 @bot.message_handler(commands=["restartservices", "RestartServices"])
 def execute_restart_services(message):
     if str(message.chat.id) != MY_CHAT_ID:
@@ -804,5 +492,1898 @@ def execute_restart_services(message):
         output = output[:4000] + "\n... (output dipotong karena terlalu panjang)"
         
     bot.send_message(message.chat.id, f"💻 *Hasil Restart Service:*\n```{output}```", parse_mode="Markdown")
+
+# Kode Python dari deepclean.sh, dijalankan terpisah agar bot tetap responsif.
+DEEPCLEAN_SOURCE = r'''import os
+os.umask(0o077)
+os.chdir("/")
+import os, time, socket, signal, contextlib
+# No interactive credentials. Only use system executables and local settings.
+os.environ.clear()
+os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LC_ALL="C.UTF-8", SYSTEMD_PAGER="cat")
+
+import argparse
+import pwd
+import fcntl
+import shutil
+from contextlib import nullcontext
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import re
+import stat
+
+def emmc_device():
+    dev = Path("/").stat().st_dev
+    sysdev = (Path("/sys/dev/block") / f"{os.major(dev)}:{os.minor(dev)}").resolve(strict=True)
+    for p in (sysdev, *sysdev.parents):
+        if re.fullmatch(r"mmcblk\d+", p.name):
+            if (p / "device/type").read_text().strip() == "MMC":
+                return dev
+            break
+    raise ValueError("root bukan eMMC terverifikasi")
+
+
+def mount_id(fd):
+    data = Path(f"/proc/self/fdinfo/{fd}").read_text()
+    match = re.search(r"^mnt_id:\s*(\d+)$", data, re.M)
+    if not match:
+        raise ValueError("missing mount id")
+    return int(match[1])
+
+
+def check_fd(fd, dev, mount, apt_parent=False):
+    s = os.fstat(fd)
+    # Armbian: allow root:root 0775 only on the parent of archives.
+    trusted = apt_parent and s.st_gid == 0 and stat.S_IMODE(s.st_mode) == 0o775
+    if (s.st_dev != dev or mount_id(fd) != mount or s.st_uid or (s.st_mode & 0o022 and not trusted)
+            or not stat.S_ISDIR(s.st_mode)):
+        raise PermissionError("Direktori atau mount tidak aman: " + os.readlink(f"/proc/self/fd/{fd}"))
+
+
+
+@contextmanager
+def pinned(path):
+    """Keep each deletion relative to a verified eMMC directory, even after a remount."""
+    path = Path(path)
+    if path not in (*TARGETS, CONFIG.parent/'data'):
+        raise PermissionError("unsafe path")
+    dev = emmc_device()
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open("/", flags)
+    try:
+        mount = mount_id(fd)
+        check_fd(fd, dev, mount)
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            check_fd(fd, dev, mount, apt_parent=(path == ARCHIVES and part == "apt"))
+        yield fd, dev, mount
+    finally:
+        os.close(fd)
+
+
+def regular(s, dev, extra_uid=None):
+    return (s.st_dev == dev and (s.st_uid == 0 or s.st_uid == extra_uid) and not s.st_mode & 0o022
+            and stat.S_ISREG(s.st_mode) and s.st_nlink == 1)
+
+
+def remove_entry(fd, name, dev, mount, recursive=False, extra_uid=None):
+    if not name or "/" in name or name in (".", ".."):
+        raise ValueError("unsafe name")
+    check_fd(fd, dev, mount)
+    s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if recursive and MEDIA.search(name):
+        raise PermissionError("Media dilindungi")
+    if recursive and stat.S_ISDIR(s.st_mode):
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            check_fd(child, dev, mount)
+            for entry in os.listdir(child):
+                remove_entry(child, entry, dev, mount, True, extra_uid)
+        finally:
+            os.close(child)
+        if not os.path.samestat(s, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+            raise PermissionError("directory changed")
+        os.rmdir(name, dir_fd=fd)
+    elif regular(s, dev, extra_uid):
+        os.unlink(name, dir_fd=fd)
+    else:
+        raise PermissionError("unsafe entry")
+
+
+ARCHIVES = Path("/var/cache/apt/archives")
+LISTS = Path("/var/lib/apt/lists")
+NODE_CACHES = (Path("/root/.npm/_cacache"), Path("/root/.cache/node-gyp"))
+
+
+@contextmanager
+def apt_lock(parent, dev, mount):
+    fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o640, dir_fd=parent)
+    try:
+        attr = os.fstat(fd)
+        if not regular(attr, dev) or mount_id(fd) != mount:
+            raise PermissionError("APT lock tidak aman")
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def node_build_running():
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            with path.open("rb") as stream:
+                args = stream.read(65536).split(b"\0")
+            if any(re.search(rb"(?:^|/)(?:pip[0-9.]*|npm(?:-cli\.js)?|npx(?:-cli\.js)?|node-gyp(?:\.js)?|make|gmake|gcc|g\+\+|cc1|cc1plus)(?:$| )", arg)
+                   for arg in args[:4]):
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+PIP = Path("/root/.cache/pip")
+TARGETS = (ARCHIVES, *NODE_CACHES, PIP, LISTS)
+MIB = 2**20
+
+
+def wanted(path, name):
+    if path == ARCHIVES:
+        return re.fullmatch(r"[a-z0-9][a-z0-9+.-]*_[^/\s_]+_[a-z0-9-]+\.deb", name)
+    if path == LISTS:
+        return re.fullmatch(r"[^.\s][^\s]*_(?:InRelease|Release(?:\.gpg)?|Packages|Sources|Translation-[\w-]+|Contents-[\w-]+|Commands-[\w-]+|Components-[\w-]+\.yml)(?:\.(?:lz4|gz|xz|bz2|zst))?", name)
+    return True
+
+
+def scan(fd, dev, mount, recursive, path=None, extra_uid=None):
+    check_fd(fd, dev, mount)
+    total = 0
+    for name in os.listdir(fd):
+        if path is not None and not wanted(path, name):
+            continue
+        if recursive and MEDIA.search(name):
+            raise PermissionError("Ditemukan file video, cache dipertahankan")
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if recursive and stat.S_ISDIR(st.st_mode):
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                total += scan(child, dev, mount, True, extra_uid=extra_uid)
+            finally:
+                os.close(child)
+        elif not regular(st, dev, extra_uid):
+            raise PermissionError("Entri tidak aman: " + repr(name))
+        total += st.st_blocks * 512
+    return total
+
+
+def deepclean(path, apply):
+    node = path in NODE_CACHES or path == PIP
+    extra_uid = None
+    if path == NODE_CACHES[1]:
+        try:
+            extra_uid = pwd.getpwnam("dadi").pw_uid
+        except KeyError:
+            pass
+    with pinned(path) as (fd, dev, mount):
+        if node and node_build_running():
+            raise BlockingIOError("Build atau instalasi pip sedang berjalan")
+        with apt_lock(fd, dev, mount) if apply and not node else nullcontext():
+            before = scan(fd, dev, mount, node, path, extra_uid)
+            print(f"{path}  {before/MIB:.2f} MiB", flush=True)
+            if apply:
+                for name in os.listdir(fd):
+                    if wanted(path, name):
+                        remove_entry(fd, name, dev, mount, node, extra_uid)
+                left = scan(fd, dev, mount, node, path, extra_uid)
+                print(f"  Tersisa {left/MIB:.2f} MiB")
+
+
+
+PROTECTED = tuple(map(Path, ("/mnt", "/media", "/run/media", "/home/Shinobi",
+                             "/var/lib/mysql", "/var/lib/dpkg")))
+# dpkg lock is inspected by APT separately, never a deletion target.
+
+
+
+def mountpoints(source=Path("/proc/self/mountinfo")):
+    result, ids = set(), set()
+    for line in source.read_text().splitlines():
+        fields = line.split()
+        if (len(fields) < 10 or fields[-4] != "-" or not fields[0].isdigit()
+                or not fields[1].isdigit() or fields[0] in ids
+                or not re.fullmatch(r"[0-9]+:[0-9]+", fields[2])
+                or not all(i.startswith("/") for i in fields[3:5])
+                or re.search(r"\\(?!040|011|012|134)", fields[4])):
+            raise ValueError("mountinfo invalid")
+        ids.add(fields[0])
+        result.add(Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])))
+    if Path("/") not in result:
+        raise ValueError("mountinfo tidak lengkap")
+    return result
+
+
+
+def safe(path, tree=False):
+    try:
+        path = Path(path)
+        if not path.is_absolute() or path == Path("/") or path.resolve() != path:
+            return False
+        if any(p == path or p in path.parents or (tree and path in p.parents) for p in PROTECTED):
+            return False
+        dev = emmc_device()
+        if any(m != Path("/") and (m == path or m in path.parents or (tree and path in m.parents))
+               for m in mountpoints()):
+            return False
+        for p in (path, *path.parents):
+            if p == Path("/"):
+                break
+            try:
+                s = p.lstat()
+            except FileNotFoundError:
+                continue
+            if (s.st_dev != dev or stat.S_ISLNK(s.st_mode) or s.st_uid != 0
+                    or s.st_mode & 0o022 or (stat.S_ISREG(s.st_mode) and s.st_nlink != 1)):
+                return False
+        return True
+    except (OSError, ValueError, RuntimeError, IndexError):
+        return False
+
+
+def safe_tree(path):
+    """Reject any nested mount, symbolic link or hardlinked file before DeepClean removes entries."""
+    path = Path(path)
+    if not safe(path, tree=True) or not path.is_dir():
+        return False
+    try:
+        dev = emmc_device()
+        def fail(error):
+            raise error
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=fail):
+            for name in dirs + files:
+                p = Path(root) / name
+                s = p.lstat()
+                if s.st_dev != dev or stat.S_ISLNK(s.st_mode) or s.st_uid or s.st_mode & 0o022:
+                    return False
+                if not stat.S_ISDIR(s.st_mode) and (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1):
+                    return False
+        return safe(path, tree=True)
+    except (OSError, ValueError):
+        return False
+
+"""Root-only, local AdGuard maintenance; no secret in command arguments or logs."""
+import base64
+
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+
+ROOT = Path("/etc/all-ai")
+CREDENTIAL = ROOT / "adguard-clean.json"
+CONFIG = Path("/opt/AdGuardHome/AdGuardHome.yaml")
+OPERATIONS = (("querylog_clear", "Query log"), ("stats_reset", "Statistics"),
+              ("cache_clear", "DNS cache"))
+
+
+def read_private(path, limit, private=False):
+    if path.resolve() != path:
+        raise ValueError("unsafe path")
+    for parent in path.parents:
+        s = parent.stat()
+        if s.st_uid or s.st_mode & 0o022:
+            raise PermissionError("unsafe directory")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        s = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(s.st_mode) or s.st_uid or s.st_nlink != 1
+                or s.st_mode & (0o077 if private else 0o022)
+                or s.st_size > limit):
+            raise PermissionError("unsafe file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("file too large")
+    return data
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=4)
+
+
+def verified_storage(pid, cfg):
+    # Accept only the standard ALL-AI vendor layout, never a custom work directory.
+    base = CONFIG.parent
+    proc = Path("/proc") / str(pid)
+    if (proc / "exe").resolve(strict=True) != base / "AdGuardHome":
+        raise ValueError("unknown executable")
+    # AdGuard defaults its own work-dir to the executable directory,
+    # independently of the service process cwd. Require exact known flags
+    # and corroborate the runtime data location if cwd differs.
+    cwd = (proc / "cwd").resolve(strict=True)
+    raw = (proc / "cmdline").read_bytes().split(b"\0")
+    args = [a.decode() for a in raw[1:] if a]
+    allowed = {"-s": "run", "--service": "run", "-c": str(CONFIG),
+               "--config": str(CONFIG), "-w": str(base), "--work-dir": str(base)}
+    while args:
+        arg = args.pop(0)
+        if arg in ("--no-check-update", "-v", "--verbose"):
+            continue
+        key, sep, value = arg.partition("=")
+        if not sep:
+            if not args:
+                raise ValueError("unknown option")
+            value = args.pop(0)
+        if allowed.get(key) != value:
+            raise ValueError("custom runtime paths")
+    if cwd != base:
+        stats = base / "data" / "stats.db"
+        confirmed = False
+        for fd in (proc / "fd").iterdir():
+            try:
+                if Path(os.readlink(fd)) == stats and os.path.samestat(fd.stat(), stats.stat()):
+                    confirmed = True
+                    break
+            except FileNotFoundError:
+                continue
+        if not confirmed:
+            raise ValueError("AdGuard work-dir not corroborated by open stats database")
+    for section in ("querylog", "statistics"):
+        if (cfg.get(section) or {}).get("dir_path") not in (None, "", str(base / "data")):
+            raise ValueError("custom data directory")
+    if not safe(CONFIG) or not safe_tree(base / "data"):
+        raise ValueError("AdGuard data not on verified eMMC")
+    # ai-actions has PrivateTmp; compare only the relevant mounts and inode
+    # identities instead of requiring identical mount namespaces.
+    data = base / "data"
+    for path in (CONFIG, data):
+        visible = proc / "root" / str(path).lstrip("/")
+        if not os.path.samestat(path.stat(), visible.stat()):
+            raise ValueError("different service filesystem")
+    for point in mountpoints(proc / "mountinfo"):
+        if point != Path("/") and (point == data or point in data.parents
+                                   or data in point.parents or point == CONFIG):
+            raise ValueError("service data on separate mount")
+
+
+def endpoint():
+    import yaml
+    cfg = yaml.safe_load(read_private(CONFIG, 2 * 1024 * 1024))
+    if (cfg.get("tls") or {}).get("force_https"):
+        raise ValueError("HTTPS required")
+    address = cfg.get("http", {}).get("address", "")
+    host, sep, port = address.rpartition(":")
+    host = host.strip("[]")
+    if not sep or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("unknown HTTP endpoint")
+    port = int(port)
+    if host in ("0.0.0.0", ""):
+        host = "127.0.0.1"
+    ip = ipaddress.IPv4Address(host)
+    assigned = {a["local"] for row in json.loads(command("ip", "-j", "-4", "addr", "show"))
+                for a in row.get("addr_info", [])}
+    if not ip.is_loopback and str(ip) not in assigned:
+        raise ValueError("not a local address")
+    for line in command("ss", "-Hltpn").splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        bind, _, number = fields[3].rpartition(":")
+        match = re.search(r'\("AdGuardHome",pid=(\d+)', line)
+        if (number == str(port) and bind.strip("[]") in (host, "0.0.0.0", "*")
+                and match):
+            verified_storage(int(match[1]), cfg)
+            return host, port
+    raise ValueError("AdGuard HTTP listener not verified")
+
+
+def auth_header(user, password):
+    if not isinstance(user, str) or not isinstance(password, str) or not user or ":" in user or not password:
+        raise ValueError("invalid credentials")
+    return "Basic " + base64.b64encode((user + ":" + password).encode()).decode("ascii")
+
+
+def api(target, header, method, name):
+    if (method, name) not in {("GET", "status"), *(("POST", n) for n, _ in OPERATIONS)}:
+        raise ValueError("operation not allowed")
+    # Numeric local IP; no proxy, redirect or remote hostname resolution.
+    conn = http.client.HTTPConnection(*target, timeout=5)
+    try:
+        conn.request(method, "/control/" + name,
+                     body=b"" if method == "POST" else None,
+                     headers={"Authorization": header, "Connection": "close"})
+        with conn.getresponse() as response:
+            return response.status
+    finally:
+        conn.close()
+
+
+
+
+def run(*args, timeout=20):
+    return subprocess.check_output(args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=timeout, text=True, env={"PATH":os.environ["PATH"], "LC_ALL":"C","HOME":"/nonexistent"}).strip()
+
+def active(unit):
+    try:
+        return run("systemctl","is-active",unit) == "active"
+    except subprocess.CalledProcessError as e:
+        if e.returncode in (3,4):
+            return False
+        raise
+
+
+"""Read kernel counters. Never open block devices or enumerate user files."""
+
+import os
+from pathlib import Path
+import re
+import time
+
+SYS = Path("/sys")
+PROC = Path("/proc")
+MIB = 1024**2
+
+
+def read(p):
+    try:
+        return p.read_text().strip()
+    except OSError:
+        return ""
+
+
+def number(path):
+    try:
+        return int(read(path), 0)
+    except ValueError:
+        return None
+
+
+def cpu():
+    row = read(PROC / "stat").splitlines()
+    if not row or not row[0].startswith("cpu "):
+        return
+    fields = [int(v) for v in row[0].split()[1:9]]
+    return sum(fields), sum(fields[3:5])
+
+
+def temperature(path):
+    value = number(path)
+    if value is not None:
+        value = value / 1000 if abs(value) > 1000 else value
+        if -40 <= value <= 150:
+            return value
+
+
+def thermal(notes, alerts, cfg=None):
+    cfg = cfg or {}
+    base = SYS / "class/thermal"
+    temps = [
+        v for p in base.glob("thermal_zone*/temp") if (v := temperature(p)) is not None
+    ]
+    if not temps:
+        for hw in (SYS / "class/hwmon").glob("hwmon*"):
+            if re.search("cpu|soc|coretemp|k10temp|thermal", read(hw / "name"), re.I):
+                temps.extend(
+                    v
+                    for p in hw.glob("temp*_input")
+                    if (v := temperature(p)) is not None
+                )
+    if temps:
+        notes.append(f"Suhu zona maksimum {max(temps):.1f} °C")
+        if max(temps) >= cfg.get("temp_high_c", 80):
+            alerts.append("Suhu zona tinggi")
+        elif max(temps) >= cfg.get("temp_warn_c", 75):
+            alerts.append("Suhu zona mulai tinggi")
+    else:
+        notes.append("Sensor suhu SoC tidak tersedia")
+    # cpufreq cooling states are a thermal constraint. Low clock alone is not evidence.
+    cooling = [
+        v
+        for d in base.glob("cooling_device*")
+        if "cpufreq" in read(d / "type").lower()
+        and (v := number(d / "cur_state")) is not None
+    ]
+    counts = [
+        v
+        for p in (SYS / "devices/system/cpu").glob(
+            "cpu[0-9]*/thermal_throttle/core_throttle_count"
+        )
+        if (v := number(p)) is not None
+    ]
+    if cooling:
+        notes.append("Status pendinginan CPU " + str(max(cooling)))
+        if max(cooling) > 0:
+            alerts.append("Pembatasan termal CPU aktif")
+    if counts:
+        notes.append(
+            "Jumlah throttling tertinggi per inti sejak boot " + str(max(counts))
+        )
+    if not cooling and not counts:
+        notes.append("Indikator throttling CPU tidak tersedia")
+
+
+def memory(cfg, notes, alerts):
+    values = {
+        k: int(v)
+        for k, v in re.findall(
+            r"^(MemTotal|MemAvailable|SwapTotal|SwapFree):\s*(\d+)",
+            read(PROC / "meminfo"),
+            re.M,
+        )
+    }
+    total = values["MemTotal"]
+    available = values["MemAvailable"]
+    limit = min(
+        total // 5, max(cfg["min_ram_mib"] * 1024, total * cfg["ram_pct"] // 100)
+    )
+    notes.append(
+        f"RAM tersedia {available//1024}/{total//1024} MiB, ambang {limit//1024} MiB"
+    )
+    if available < limit:
+        alerts.append("RAM tersedia rendah")
+    swap = values.get("SwapTotal", 0)
+    if swap:
+        used = swap - values["SwapFree"]
+        notes.append(f"Swap terpakai {used//1024}/{swap//1024} MiB")
+        if used * 100 >= swap * 90:
+            alerts.append("Penggunaan swap tinggi")
+    else:
+        notes.append("Tanpa swap")
+
+
+def space(path, label, cfg, notes, alerts):
+    disk = os.statvfs(path)
+    total = disk.f_blocks * disk.f_frsize // MIB
+    free = disk.f_bavail * disk.f_frsize // MIB
+    limit = max(1, min(16384, total * cfg["disk_pct"] // 100))
+    notes.append(f"{label} bebas {free}/{total} MiB, ambang {limit} MiB")
+    if free < limit:
+        alerts.append("Ruang " + label + " rendah")
+    return free
+
+
+def drives(notes, alerts):
+    for dev in sorted((SYS / "block").glob("*")):
+        if not re.fullmatch(r"mmcblk\d+|sd[a-z]+|nvme\d+n\d+", dev.name):
+            continue
+        emmc = read(dev / "device/type") == "MMC"
+        kind = (
+            "eMMC"
+            if emmc
+            else ("HDD" if number(dev / "queue/rotational") == 1 else "Disk")
+        )
+        label = f"{kind} {dev.name}"
+        fields = read(dev / "stat").split()
+        if len(fields) >= 7 and fields[6].isdecimal():
+            notes.append(f"{label} tulis {int(fields[6])//2048} MiB sejak boot")
+        if emmc:
+            eol = number(dev / "device/pre_eol_info")
+            wear = [
+                int(x, 16)
+                for x in read(dev / "device/life_time").split()
+                if re.fullmatch("0x[0-9a-fA-F]{2}", x)
+            ]
+            wear = [x for x in wear if 1 <= x <= 11]
+            notes.append(
+                f"{label} kode umur {max(wear,default='?')}, pre-EOL {eol or '?'}"
+            )
+            if eol in (2, 3) or max(wear, default=0) >= 9:
+                alerts.append("Periksa umur eMMC " + dev.name)
+        elif busy(dev):
+            for sensor in (dev / "device/hwmon").glob("hwmon*/temp1_input"):
+                value = temperature(sensor)
+                if value is not None:
+                    notes.append(f"{label} {value:.1f} °C")
+                    if value >= 55 and kind == "HDD":
+                        alerts.append("Suhu HDD tinggi " + dev.name)
+
+
+def telemetry_mounts():
+    result = {}
+    for line in read(PROC / "self/mountinfo").splitlines():
+        left, sep, right = line.partition(" - ")
+        fields = left.split()
+        volume = right.split()
+        if not sep or len(fields) < 6 or len(volume) < 2:
+            continue
+        point = fields[4]
+        if point in ("/var/log", "/mnt/External", "/home/Shinobi/videos"):
+            result[point] = (volume[0], volume[1], fields[2])
+    return result
+
+
+def zram_log():
+    fs, src, dev = telemetry_mounts().get("/var/log", ("", "", ""))
+    return bool(
+        fs in ("ext4", "ext2", "ext3", "btrfs")
+        and re.fullmatch(r"/dev/zram[0-9]+", src)
+        and read(SYS / "class/block" / Path(src).name / "dev") == dev
+    )
+
+
+def external_disk(volume):
+    fs, src, dev = volume
+    if fs not in {
+        "ext2",
+        "ext3",
+        "ext4",
+        "btrfs",
+        "xfs",
+        "exfat",
+        "ntfs",
+        "ntfs3",
+        "fuseblk",
+        "vfat",
+    }:
+        return
+    if src.startswith("/dev/disk/"):
+        src = os.path.realpath(src)
+    match = re.fullmatch(r"/dev/(sd[a-z]+)\d*", src)
+    if not match:
+        return
+    # FUSE has its own virtual major:minor, so identify the local backing partition.
+    partition = read(SYS / "class/block" / Path(src).name / "dev")
+    if not partition or (fs != "fuseblk" and dev != partition):
+        return
+    return SYS / "block" / match[1]
+
+
+def busy(dev):
+    fields = read(dev / "stat").split()
+    return (
+        len(fields) >= 9
+        and fields[8].isdecimal()
+        and int(fields[8]) > 0
+        and read(dev / "device/power/runtime_status") == "active"
+    )
+
+
+def storage(cfg, notes, alerts, light):
+    table = telemetry_mounts()
+    if zram_log():
+        disk = os.statvfs("/var/log")
+        free = disk.f_bavail * disk.f_frsize // MIB
+        total = disk.f_blocks * disk.f_frsize // MIB
+        notes.append(f"Log ZRAM bebas {free}/{total} MiB")
+        if free * 5 <= total:
+            alerts.append("Ruang log ZRAM rendah")
+    ext = table.get("/mnt/External")
+    if Path("/etc/systemd/system/ai-cctv.service").exists() and (
+        not ext or table.get("/home/Shinobi/videos") != ext
+    ):
+        alerts.append("Mount rekaman Shinobi tidak siap")
+    if light or not ext:
+        return
+    disk = external_disk(ext)
+    if disk is None:
+        notes.append("Kapasitas eksternal dilewati, sumber lokal belum terverifikasi")
+    elif busy(disk):
+        try:
+            space("/mnt/External", "eksternal", cfg, notes, alerts)
+        except OSError:
+            alerts.append("Kapasitas eksternal tidak tersedia")
+    else:
+        notes.append(f"HDD lokal {ext[0]} terpasang, kapasitas dilewati saat idle")
+
+
+def sample(cfg, notes, alerts, light):
+    first = cpu()
+    memory(cfg, notes, alerts)
+    thermal(notes, alerts, cfg)
+    free = space("/", "root", cfg, notes, alerts)
+    if not light:
+        drives(notes, alerts)
+    storage(cfg, notes, alerts, light)
+    if first:
+        time.sleep(0.2)
+        second = cpu()
+        if second and second[0] > first[0]:
+            used = max(
+                0, min(100, 100 - 100 * (second[1] - first[1]) / (second[0] - first[0]))
+            )
+            notes.append(
+                f"CPU sesaat {used:.1f}% · load 15 menit {os.getloadavg()[2]:.2f}"
+            )
+            if used >= 95 and os.getloadavg()[2] >= (os.cpu_count() or 1):
+                alerts.append("Beban CPU tinggi")
+    return free
+
+def clean_archives(candidates=None, index=None):
+    # No child apt-get under locks. Keep indexes, partial downloads and unrelated files.
+    with pinned(ARCHIVES) as (fd, dev, mount):
+        with apt_lock(fd, dev, mount):
+            for name in os.listdir(fd):
+                if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*_[^/\s_]+_[a-z0-9-]+[.]deb", name):
+                    continue
+                if candidates is not None:
+                    from urllib.parse import unquote
+                    pkg, version, arch = name[:-4].split("_")
+                    if not any((key, unquote(version)) in candidates for key in (pkg, pkg + ":" + arch)):
+                        continue
+                    if not index or index != package_index():
+                        raise ValueError("indeks APT berubah")
+                remove_entry(fd, name, dev, mount)
+
+
+def package_index():
+    if not safe(LISTS, tree=True):
+        return ()
+    result = []
+    for p in LISTS.glob("*_Packages*"):
+        s = p.lstat()
+        if (not re.fullmatch(r".+_Packages(?:[.](?:gz|lz4|xz|bz2|zst))?", p.name)
+                or not s.st_size or not regular(s, emmc_device())):
+            return ()
+        result.append((p.name, s.st_ino, s.st_size, s.st_mtime_ns))
+    return tuple(sorted(result))
+
+
+
+"""Bounded local checks and threshold-based APT maintenance on Armbian."""
+
+from contextlib import contextmanager
+import fcntl
+import http.client
+import ipaddress
+import hashlib
+import stat
+import shutil
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+
+MIB = 1024**2
+REFRESH_CONFIG = Path("/etc/all-ai/refresh.conf")
+CACHE = Path("/var/cache/apt/archives")
+INDEX = Path("/var/lib/apt/lists")
+STATUS = Path("/run/all-ai-refresh.json")
+SERVICES = """unbound AdGuardHome smbd nmbd cups saned.socket avahi-daemon jetdirect
+p910nd nginx cloudflared tailscaled armbianbot aria2 ariang mariadb mysql postgresql
+ai-monitor ai-aria2 ai-cloudflared shinobi pm2-root""".split()
+# Only these services can be explicitly opted into a single start on failure.
+RECOVER = {"ai-monitor", "ai-cloudflared", "nginx", "unbound", "AdGuardHome"}
+BOUNDS = {
+    "ram_pct": (1, 20),
+    "temp_warn_c": (45, 95),
+    "temp_high_c": (46, 100),
+    "disk_pct": (1, 30),
+    "interval_hours": (1, 168),
+    "min_free_mib": (128, 65536),
+    "min_cache_mib": (1, 8192),
+    "min_ram_mib": (1, 8192),
+    "nginx_log_mib": (1, 8192),
+}
+FLAGS = {"autoclean", "dns_check", "telegram"}
+
+
+def parse(text):
+    out = {}
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or key in out:
+            raise ValueError("Baris konfigurasi tidak valid atau ganda")
+        if (
+            key in BOUNDS
+            and value.isdecimal()
+            and BOUNDS[key][0] <= int(value) <= BOUNDS[key][1]
+        ):
+            out[key] = int(value)
+        elif key in FLAGS and value in {"yes", "no"}:
+            out[key] = value == "yes"
+        elif key == "recover":
+            units = {v.strip() for v in value.split(",") if v.strip()}
+            if not units <= RECOVER:
+                raise ValueError("Nama layanan pemulihan ditolak")
+            out[key] = units
+        else:
+            raise ValueError("Kunci atau nilai konfigurasi REFRESH tidak valid")
+    out.setdefault("ram_pct", 15)
+    out.setdefault("temp_warn_c", 75)
+    out.setdefault("temp_high_c", 80)
+    if out["temp_warn_c"] >= out["temp_high_c"]:
+        raise ValueError("Ambang suhu awal harus di bawah ambang tinggi")
+    out.setdefault("disk_pct", 10)
+    if set(out) != set(BOUNDS) | FLAGS | {"recover"}:
+        raise ValueError("Konfigurasi REFRESH belum lengkap")
+    return out
+
+
+def config(default=None):
+    if not os.path.lexists(REFRESH_CONFIG) and default:
+        return parse(default.read_text())
+    if REFRESH_CONFIG.resolve() != REFRESH_CONFIG:
+        raise ValueError("Symlink konfigurasi ditolak")
+    for p in (REFRESH_CONFIG, REFRESH_CONFIG.parent):
+        s = p.stat()
+        if s.st_uid or s.st_mode & 0o022:
+            raise ValueError("Periksa izin REFRESH")
+    if not REFRESH_CONFIG.is_file() or REFRESH_CONFIG.stat().st_nlink != 1:
+        raise ValueError("Bukan file konfigurasi tunggal")
+    return parse(REFRESH_CONFIG.read_text())
+
+
+def cmd(*args, timeout=10):
+    return sp.run(
+        args, check=True, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=timeout
+    ).stdout.strip()
+
+
+def inventory():
+    # One systemd query. Ignore packages with no unit and avoid reading ExecStart.
+    names = [n if "." in n else n + ".service" for n in SERVICES]
+    result = sp.run(
+        [
+            "systemctl",
+            "show",
+            "--property=Id,LoadState,ActiveState,UnitFileState",
+            *names,
+        ],
+        stdout=sp.PIPE,
+        stderr=sp.DEVNULL,
+        timeout=15,
+        text=True,
+    )
+    units = {}
+    for block in result.stdout.strip().split("\n\n"):
+        row = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        name = row.get("Id", "").removesuffix(".service")
+        if name in SERVICES and row.get("LoadState") == "loaded":
+            units[name] = (row["ActiveState"], row.get("UnitFileState") == "enabled")
+    if result.returncode and not units:
+        raise RuntimeError("Status systemd tidak tersedia")
+    return units
+
+
+def local_path(path, mounts, tree=False):
+    if any(
+        m != Path("/")
+        and (m == path or m in path.parents or (tree and path in m.parents))
+        for m in mounts
+    ):
+        return False
+    return path.resolve() == path
+
+
+def mounts():
+    # No traversal of remote mounts. Mountinfo uses octal escapes.
+    paths = set()
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        paths.add(
+            Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4]))
+        )
+    if Path("/") not in paths:
+        raise ValueError("Informasi mount tidak lengkap")
+    return paths
+
+
+def legacy_cron(base=Path("/")):
+    files = [base / "etc/crontab", base / "var/spool/cron/crontabs/root"]
+    for directory in (
+        "/etc/cron.d",
+        "/etc/cron.hourly",
+        "/etc/cron.daily",
+        "/etc/cron.weekly",
+        "/etc/cron.monthly",
+    ):
+        files.extend((base / directory.lstrip("/")).glob("*"))
+    for file in files:
+        if file.is_file() and any(
+            re.search(
+                r"cleanup\.sh|clean-stb|cleanup-stb|ai-full-clean|ai-refresh|ai-health|ALL-AI.*refresh|(?:^|[\s/])refresh(?:\.sh|\.py)?(?:[\s;&|>]|$)",
+                line.split("#")[0],
+                re.I,
+            )
+            for line in file.read_text(errors="replace").splitlines()
+        ):
+            yield file
+
+
+TIMER_TIMEOUT = 30
+
+
+class ScheduleUnavailable(ValueError):
+    """An incomplete inventory must never be interpreted as an empty one."""
+
+
+def legacy_timers():
+    found = set()
+    for args in [
+        ["list-units", "--state=active,activating,waiting"],
+        ["list-unit-files", "--state=enabled,enabled-runtime"],
+    ]:
+        try:
+            timers = cmd(
+                "systemctl",
+                *args,
+                "--type=timer",
+                "--no-legend",
+                "--plain",
+                "--no-pager",
+                timeout=TIMER_TIMEOUT,
+            )
+        except sp.TimeoutExpired as exc:
+            raise ScheduleUnavailable(
+                f"Inventaris timer systemctl {args[0]} melewati {TIMER_TIMEOUT} detik"
+            ) from exc
+        except (OSError, sp.SubprocessError, UnicodeError) as exc:
+            raise ScheduleUnavailable(
+                f"Inventaris timer systemctl {args[0]} gagal"
+            ) from exc
+        for line in timers.splitlines():
+            name = line.strip().split()[0] if line.strip() else ""
+            if name not in ("ai-refresh.timer", "ai-health.timer", "ai-full-clean.timer") and re.search(
+                r"clean-stb|cleanup-stb|^(?:(?:all-ai|ai|stb)[-_.])?(?:refresh|full-clean)(?:[._-]|$)",
+                name,
+                re.I,
+            ):
+                found.add(name)
+    return found
+
+
+def duplicate(base=Path("/")):
+    return any(legacy_cron(base)) or bool(legacy_timers())
+
+
+def cache_large(limit):
+    total = 0
+    with os.scandir(CACHE) as entries:
+        for f in entries:
+            if f.name.endswith(".deb") and f.is_file(follow_symlinks=False):
+                total += f.stat(follow_symlinks=False).st_blocks * 512
+                if total >= limit * MIB:
+                    return True
+    return False
+
+
+def autoclean(cfg, free, points, dry, notes):
+    if not cfg["autoclean"] or free >= cfg["min_free_mib"]:
+        return
+    if not safe(CACHE, tree=True) or not safe(INDEX, tree=True):
+        notes.append("Cache APT bukan direktori lokal aman")
+        return
+    if not cache_large(cfg["min_cache_mib"]):
+        return
+    index = package_index()
+    if not index:
+        notes.append("Lewati autoclean tanpa indeks APT lokal")
+        return
+    periodic = cmd(
+        "apt-config",
+        "shell",
+        "Auto",
+        "APT::Periodic::AutocleanInterval",
+        "Clean",
+        "APT::Periodic::CleanInterval",
+    )
+    if any(v not in ("0", "") for v in re.findall("'([^']*)'", periodic)):
+        notes.append("Pembersihan APT berkala sudah diatur")
+        return
+    opts = [
+        "-o",
+        f"Dir::Cache::archives={CACHE}",
+        "-o", f"Dir::State::lists={INDEX}",
+        "-o",
+        "Dir::Cache::pkgcache=",
+        "-o",
+        "Dir::Cache::srcpkgcache=",
+        "autoclean",
+    ]
+    simulated = cmd("apt-get", "-s", *opts, timeout=45)
+    if not any(line.startswith("Del ") for line in simulated.splitlines()):
+        return
+    if dry:
+        notes.append("Rencana autoclean paket usang")
+    else:
+        candidates = {tuple(parts[1:3]) for line in simulated.splitlines()
+                      if (parts := line.split()) and parts[0] == "Del" and len(parts) >= 3}
+        if candidates and index == package_index():
+            clean_archives(candidates, index)
+            notes.append("Autoclean paket usang selesai")
+        else:
+            notes.append("Autoclean dilewati: kandidat atau indeks APT berubah")
+
+
+def probe(name, port, host="127.0.0.1", timeout=4):
+    try:
+        if name == "tailscaled":
+            return (
+                json.loads(cmd("tailscale", "status", "--json", timeout=4))[
+                    "BackendState"
+                ]
+                == "Running"
+            )
+        answer = cmd(
+            "dig",
+            "+time=2",
+            "+tries=1",
+            "+short",
+            "@" + host,
+            "-p",
+            str(port),
+            "example.org",
+            "A",
+            timeout=timeout,
+        )
+        return any(
+            re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", line)
+            for line in answer.splitlines()
+        )
+    except (OSError, sp.SubprocessError, KeyError, ValueError):
+        return False
+
+
+def dns_ports(timeout=10):
+    # Use kernel-reported local listeners, never a configured remote resolver.
+    listening = {}
+    for line in cmd("ss", "-Hlunp", timeout=timeout).splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        host, sep, port = fields[3].rpartition(":")
+        if not sep or port not in {"53", "5335"}:
+            continue
+        host = host.strip("[]")
+        if host in {"*", "0.0.0.0", "::"}:
+            host = "::1" if host == "::" else "127.0.0.1"
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if address.is_unspecified or address.is_multicast or address.is_link_local:
+            continue
+        if port == "53" and re.search(r'\("AdGuardHome",pid=\d+', line):
+            name = "AdGuardHome"
+        elif port == "5335" and address.is_loopback:
+            name = "unbound"
+        else:
+            continue
+        listening.setdefault(name, set()).add(str(address))
+    return {name: sorted(hosts, key=lambda h: (not ipaddress.ip_address(h).is_loopback,
+                                              ipaddress.ip_address(h).version, h))
+            for name, hosts in listening.items()}
+
+
+def pm2_camera():
+    # Read existing process metadata only; invoking pm2 can spawn a daemon.
+    base = Path("/root/.pm2")
+    try:
+        daemon = int((base / "pm2.pid").read_text().strip())
+        proc = Path("/proc") / str(daemon)
+        if daemon <= 1 or proc.stat().st_uid != 0 or b"PM2" not in (proc / "cmdline").read_bytes():
+            return False
+        for file in (base / "pids").glob("camera-*.pid"):
+            try:
+                pid = int(file.read_text().strip())
+                child = Path("/proc") / str(pid)
+                if pid <= 1 or child.stat().st_uid != 0:
+                    continue
+                status = (child / "status").read_text()
+                if (re.search(r"(?m)^PPid:\s+" + str(daemon) + r"$", status)
+                        and re.search(r"(?m)^State:\s+[^ZX]", status)
+                        and (child / "cwd").resolve() == Path("/home/Shinobi")):
+                    return True
+            except (OSError, ValueError):
+                continue
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def cctv_mount():
+    external = Path("/mnt/External")
+    source = external / "Shinobi/videos"
+    target = Path("/home/Shinobi/videos")
+    try:
+        return (external.is_mount() and target.is_mount()
+                and source.resolve() == source and target.resolve() == target
+                and source.stat().st_dev != Path("/").stat().st_dev
+                and os.path.samestat(source.stat(), target.stat()))
+    except OSError:
+        return False
+
+
+def http_probe():
+    # Only our own loopback sites. No forwarding, redirects or response bodies.
+    found = False
+    for path in Path("/etc/nginx/conf.d").glob("all-ai-*.conf"):
+        if path.is_symlink() or path.stat().st_size > 16384:
+            continue
+        match = re.search(
+            r"(?m)^\s*listen 127\.0\.0\.1:(6880|8085|8282);", path.read_text()
+        )
+        if not match:
+            continue
+        found = True
+        conn = http.client.HTTPConnection("127.0.0.1", int(match[1]), timeout=2)
+        try:
+            conn.request("HEAD", "/")
+            if not 200 <= conn.getresponse().status < 400:
+                return False
+        finally:
+            conn.close()
+    return True if found else None
+
+
+def functional(name):
+    try:
+        if name == "nginx":
+            return http_probe()
+        if name == "cups" and shutil.which("lpstat"):
+            return "scheduler is running" in cmd(
+                "lpstat", "-h", "localhost:631", "-r", timeout=3
+            )
+        if name == "smbd" and shutil.which("smbcontrol"):
+            return (
+                "pong"
+                in cmd("smbcontrol", "-t", "2", "smbd", "ping", timeout=3).lower()
+            )
+        if name == "ai-monitor":
+            pid = cmd(
+                "systemctl", "show", "ai-monitor", "-p", "MainPID", "--value", timeout=3
+            )
+            path = Path("/run/ai-monitor/ready")
+            if not pid.isdecimal() or pid == "0":
+                return False
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                return (
+                    stat.S_ISREG(os.fstat(fd).st_mode)
+                    and os.read(fd, 20) == pid.encode()
+                )
+            finally:
+                os.close(fd)
+    except (OSError, sp.SubprocessError, http.client.HTTPException, ValueError):
+        return False
+
+
+def write_state(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+RECOVERY = Path("/run/all-ai-recovery.json")
+COOLDOWN = 3600
+WINDOW = 86400
+
+
+def recover(name, dry, notes):
+    now = time.monotonic()
+    history = json.loads(RECOVERY.read_text()) if RECOVERY.exists() else {}
+    times = [t for t in history.get(name, []) if now - t < WINDOW]
+    if len(times) >= 2 or (times and now - times[-1] < COOLDOWN):
+        notes.append("Pemulihan ditunda " + name + " (cooldown/batas harian)")
+        return None
+    if dry:
+        notes.append("Rencana start " + name)
+        return False
+    try:
+        state = cmd(
+            "systemctl",
+            "show",
+            name,
+            "-p",
+            "ActiveState,UnitFileState,Result,ExecMainStatus",
+            "--no-pager",
+            timeout=4,
+        )
+        values = dict(line.split("=", 1) for line in state.splitlines() if "=" in line)
+        if (
+            values.get("ActiveState") != "failed"
+            or values.get("UnitFileState") != "enabled"
+            or values.get("Result") == "start-limit-hit"
+            or values.get("ExecMainStatus") == "78"
+        ):
+            notes.append("Start dibatalkan " + name)
+            return None
+        # Persist the attempt before starting, including failures/timeouts.
+        history[name] = times + [now]
+        write_state(RECOVERY, history)
+        cmd("systemctl", "start", name, timeout=12)
+        if cmd("systemctl", "is-active", name, timeout=3) == "active":
+            notes.append("Pulih " + name)
+            return True
+    except (OSError, sp.SubprocessError):
+        pass
+    notes.append("Start gagal " + name)
+    return False
+
+
+def check_services(cfg, units, dry, blocked, notes, alerts):
+    ports = {"unbound": 5335, "AdGuardHome": 53}
+    listening = {}
+    if cfg["dns_check"] and any(
+        name in units and units[name][0] == "active" for name in ports
+    ):
+        try:
+            listening = dns_ports()
+        except (OSError, ValueError, sp.SubprocessError):
+            alerts.append("Pemeriksaan port DNS gagal")
+    started = False
+    for name, (state, enabled) in sorted(units.items()):
+        if state == "failed":
+            if (
+                enabled
+                and name in cfg["recover"]
+                and name in RECOVER
+                and not blocked
+                and not started
+            ):
+                outcome = recover(name, dry, notes)
+                started = outcome is not None
+                if outcome:
+                    continue
+            alerts.append("Gagal " + name)
+        elif state == "active":
+            if name == "tailscaled" or (cfg["dns_check"] and name in ports):
+                if name in ports:
+                    hosts = listening.get(name, [])
+                    if not hosts:
+                        alerts.append("DNS lokal tidak ditemukan: " + name)
+                        continue
+                    ok = any(probe(name, ports[name], host) for host in hosts[:2])
+                else:
+                    ok = probe(name, None)
+            else:
+                ok = functional(name)
+            if ok is False:
+                alerts.append("Periksa fungsi " + name)
+            elif ok is True:
+                notes.append("Respons OK " + name)
+        elif enabled and state == "inactive":
+            if name != "pm2-root":
+                notes.append("Tidak aktif " + name + " (dibiarkan)")
+    if "pm2-root" in units or "shinobi" in units:
+        if pm2_camera():
+            notes.append("Shinobi camera: proses PM2 terdeteksi")
+            if units.get("pm2-root", ("", False))[0] == "inactive":
+                notes.append("PM2 berjalan di luar unit systemd")
+        elif "pm2-root" in units:
+            alerts.append("Shinobi camera belum terverifikasi melalui PID PM2")
+        if cctv_mount():
+            notes.append("Mount rekaman Shinobi OK")
+        else:
+            alerts.append("Mount rekaman Shinobi tidak terverifikasi; jangan mulai kamera")
+
+
+LOGDIR = Path("/var/log/all-ai")
+RULE = Path("/usr/local/share/all-ai/refresh.logrotate")
+
+
+def rotate(points, dry, notes):
+    # Only eMMC: /var/log on ZRAM or external storage is left untouched.
+    if not safe(LOGDIR, tree=True) or not safe(RULE):
+        notes.append("Log ALL-AI dilewati: bukan eMMC terverifikasi")
+        return
+    logpoints = points
+    if zram_log():
+        notes.append("Log ZRAM dilewati: bukan eMMC")
+        return
+    if not local_path(LOGDIR, logpoints, True) or not local_path(RULE, points):
+        notes.append("Log ALL-AI dilewati pada mount terpisah atau symlink")
+        return
+    if not RULE.is_file() or not shutil.which("logrotate"):
+        notes.append("Aturan logrotate ALL-AI atau paket belum terpasang")
+        return
+    for path in (RULE, LOGDIR.parent, LOGDIR):
+        if path.exists() and (path.stat().st_uid or path.stat().st_mode & 0o022):
+            raise PermissionError
+    if LOGDIR.exists() and (not LOGDIR.is_dir() or LOGDIR.stat().st_mode & 0o077):
+        raise PermissionError
+    if (
+        hashlib.sha256(RULE.read_bytes()).hexdigest()
+        != "a2cc5505b326298ae74e7fac5ea1924b33f32fcef9f959d30021b65579f080ae"
+    ):
+        raise PermissionError
+    marker = LOGDIR / ".refresh"
+    if LOGDIR.exists() and (
+        marker.is_symlink()
+        or not marker.is_file()
+        or marker.read_bytes() != b"ALL-AI REFRESH\n"
+    ):
+        raise PermissionError
+    logfile = LOGDIR / "maintenance.log"
+    state = LOGDIR / "rotation.state"
+    for path in [
+        logfile,
+        state,
+        *(LOGDIR / f"maintenance.log.{n}" for n in range(1, 6)),
+    ]:
+        if path.is_symlink() or (
+            path.exists()
+            and (
+                not path.is_file()
+                or path.stat().st_nlink != 1
+                or path.stat().st_uid
+                or path.stat().st_mode & 0o077
+            )
+        ):
+            raise PermissionError
+    if dry:
+        cmd("logrotate", "--debug", "-s", "/dev/null", str(RULE), timeout=5)
+        notes.append("Simulasi logrotate ALL-AI")
+        return
+    changes = [
+        s
+        for s in notes
+        if s.startswith(("Pulih ", "Start gagal ", "Autoclean paket usang selesai"))
+    ]
+    if changes:
+        if not LOGDIR.exists():
+            LOGDIR.mkdir(mode=0o700)
+            marker.write_bytes(b"ALL-AI REFRESH\n")
+        fd = os.open(
+            logfile, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
+        )
+        with os.fdopen(fd, "a") as f:
+            print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), *changes, file=f)
+    if logfile.exists() and logfile.stat().st_size >= 256 * 1024:
+        cmd("logrotate", "-s", str(state), str(RULE), timeout=8)
+        notes.append("Logrotate ALL-AI selesai")
+
+
+def low_priority():
+    # Only adjust this short-lived worker. Never change a monitored process.
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) < 15:
+            os.setpriority(os.PRIO_PROCESS, 0, 15)
+        if shutil.which("ionice"):
+            cmd("ionice", "-c", "3", "-p", str(os.getpid()), timeout=2)
+    except (OSError, sp.SubprocessError):
+        pass
+
+
+# arp-scan 1.9.x reads this six-hex-prefix database on demand.
+OUI = Path("/usr/share/arp-scan/ieee-oui.txt")
+OUI_ATTEMPT = Path("/var/lib/all-ai-oui-attempt")
+OUI_URL = "https://standards-oui.ieee.org/oui/oui.csv"
+OUI_PERIOD = 30 * 86400
+OUI_RETRY = 86400
+
+
+def convert_ieee(path):
+    import csv
+    if path.stat().st_size > 16*MIB:
+        raise ValueError("Unduhan IEEE terlalu besar")
+    with path.open(encoding="utf-8-sig",newline="") as stream, tempfile.TemporaryFile(mode="w+",encoding="utf-8",dir=path.parent) as buf:
+        for row in csv.DictReader(stream):
+            prefix=(row.get("Assignment") or "").strip().upper()
+            vendor=" ".join((row.get("Organization Name") or "").split())
+            if re.fullmatch("[A-F0-9]{6}",prefix) and vendor and all(c.isprintable() for c in vendor):
+                print(prefix,vendor,sep="\t",file=buf)
+        buf.seek(0)
+        with path.open("w",encoding="utf-8") as target:
+            shutil.copyfileobj(buf,target)
+
+def valid_oui(path):
+    if not 300000 <= path.stat().st_size <= 8 * MIB:
+        return False
+    prefixes = set()
+    with path.open(encoding="utf-8", errors="strict") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"([0-9a-fA-F]{6})[ \t]+([^\x00-\x1f].*)", line)
+            if not match:
+                return False
+            prefixes.add(match[1].upper())
+    return len(prefixes) >= 20000
+
+
+def update_oui(dry, notes, alerts):
+    # No work on machines without arp-scan; no network requests on dry-run.
+    if not shutil.which("arp-scan") or not OUI.is_file():
+        return
+    now = time.time()
+    try:
+        if not all(safe(p) for p in (OUI, OUI.parent, OUI_ATTEMPT)):
+            alerts.append("Database Brand dilewati: bukan eMMC terverifikasi")
+            return
+        for path in (OUI, OUI.parent, OUI_ATTEMPT.parent):
+            attrs = path.stat()
+            if path.resolve() != path or attrs.st_uid or attrs.st_mode & 0o022:
+                raise PermissionError("OUI path not trusted")
+        if OUI.stat().st_nlink != 1:
+            raise PermissionError("OUI database linked")
+        if now - OUI.stat().st_mtime < OUI_PERIOD:
+            return
+        if os.path.lexists(OUI_ATTEMPT):
+            attrs = OUI_ATTEMPT.lstat()
+            if (not stat.S_ISREG(attrs.st_mode) or attrs.st_uid
+                    or attrs.st_mode & 0o022 or attrs.st_nlink != 1):
+                raise PermissionError("OUI attempt state not trusted")
+            if now - attrs.st_mtime < OUI_RETRY:
+                return
+        if dry:
+            notes.append("Rencana pembaruan database Brand (30 hari)")
+            return
+        # Skip rather than compete for the last RAM/disk during install.
+        mem = Path("/proc/meminfo").read_text()
+        match = re.search(r"(?m)^MemAvailable:\s+(\d+)", mem)
+        if not match or int(match[1]) < 128 * 1024 or shutil.disk_usage(OUI.parent).free < 256 * MIB:
+            notes.append("Pembaruan Brand ditunda karena RAM atau disk")
+            return
+        if not shutil.which("curl"):
+            return
+        write_state(OUI_ATTEMPT, {"attempt": now})
+        fd, filename = tempfile.mkstemp(prefix=".oui-", dir=OUI.parent)
+        os.close(fd)
+        tmp = Path(filename)
+        try:
+            cmd("curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+                "-fsSL", "--connect-timeout", "8", "--max-time", "30",
+                "--max-filesize", str(16 * MIB), "-o", str(tmp), OUI_URL, timeout=35)
+            convert_ieee(tmp)
+            if not valid_oui(tmp):
+                raise ValueError("OUI validation")
+            tmp.chmod(0o644)
+            os.replace(tmp, OUI)
+            notes.append("Database Brand diperbarui")
+        finally:
+            tmp.unlink(missing_ok=True)
+    except (OSError, ValueError, sp.SubprocessError):
+        alerts.append("Pembaruan database Brand gagal; database lama dipertahankan")
+
+
+def refresh_inspect(cfg, dry, light=False):
+    notes, alerts = [], []
+    units = inventory()
+    points = mounts()
+    try:
+        blocked = duplicate()
+    except (ScheduleUnavailable, OSError, UnicodeError) as exc:
+        blocked = True
+        alerts.append(f"{exc}, hanya pantau")
+    else:
+        if blocked:
+            alerts.append("Jadwal REFRESH lain terdeteksi, hanya pantau")
+    free = sample(cfg, notes, alerts, light)
+    notes.append("Unit terdeteksi: " + ", ".join(sorted(units)))
+    if not light and "nginx" in units:
+        zram = zram_log()
+        logpoints = points - {Path("/var/log")} if zram else points
+        threshold = min(cfg["nginx_log_mib"], 5) if zram else cfg["nginx_log_mib"]
+        for filename in ("access.log", "error.log"):
+            p = Path("/var/log/nginx") / filename
+            if (
+                local_path(p, logpoints)
+                and p.is_file()
+                and p.stat().st_size >= threshold * MIB
+            ):
+                alerts.append("Periksa logrotate Nginx " + filename)
+    if "ai-aria2" in units:
+        dest = Path("/mnt/External/Downloads/IDM")
+        if not any(p in points for p in [dest, dest.parent, dest.parent.parent]):
+            alerts.append("Mount unduhan tidak terdeteksi")
+    check_services(cfg, units, dry, blocked, notes, alerts)
+    if not blocked and not light:
+        update_oui(dry, notes, alerts)
+        try:
+            autoclean(cfg, free, points, dry, notes)
+        except (OSError, ValueError, sp.SubprocessError):
+            alerts.append("Pemeriksaan atau autoclean APT gagal")
+
+        try:
+            rotate(points, dry, notes)
+        except (OSError, sp.SubprocessError):
+            alerts.append("Logrotate ALL-AI gagal atau jalur tidak aman")
+    return notes, alerts, blocked
+
+
+
+
+DEFAULT_CONFIG = """interval_hours=6
+min_free_mib=2048
+min_cache_mib=128
+autoclean=yes
+min_ram_mib=96
+nginx_log_mib=64
+dns_check=yes
+recover=
+telegram=no
+"""
+MEDIA = re.compile(r"(?i)(?:^|[_.-])(?:shinobi|cctv|recordings?|videos?)(?:[_.-]|$)|\.(?:mkv|mp4|ts|mov|m4v|m3u8|webm|avi|flv|h26[45]|jpg|jpeg|png|m4s|hevc|dav)(?:\.|$)")
+ROTATED = re.compile(r"\.(?:gz|old|xz|bz2|zst|\d+)$")
+DIRFLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def opened(dev):
+    busy_files=set()
+    for folder in Path("/proc").glob("[0-9]*/fd"):
+        try:
+            for link in folder.iterdir():
+                try:
+                    s=link.stat()
+                    if s.st_dev==dev:
+                        busy_files.add(s.st_ino)
+                except (FileNotFoundError,ProcessLookupError):
+                    continue
+        except (FileNotFoundError,ProcessLookupError):
+            continue
+    return busy_files
+
+def sweep(fd,dev,mount,tmp,busy_files,cutoff):
+    count=size=protected=0
+    for name in os.listdir(fd):
+        if MEDIA.search(name) or (tmp and name.lower().endswith((".conf",".yaml",".yml",".ini",".cfg",".db",".sqlite",".docx",".pdf",".xlsx",".odt",".pem",".key"))):
+            protected+=1
+            continue
+        try:
+            s=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if s.st_dev!=dev or stat.S_ISLNK(s.st_mode):
+                protected+=1
+                continue
+            if stat.S_ISDIR(s.st_mode):
+                # Only descend through directories whose name cannot be swapped by a user.
+                if s.st_uid or (s.st_mode & 0o022 and not s.st_mode & stat.S_ISVTX):
+                    protected+=1
+                    continue
+                child=os.open(name,DIRFLAGS,dir_fd=fd)
+                try:
+                    if mount_id(child)!=mount or not os.path.samestat(s,os.fstat(child)):
+                        protected+=1
+                        continue
+                    n,b,k=sweep(child,dev,mount,tmp,busy_files,cutoff)
+                    count+=n
+                    size+=b
+                    protected+=k
+                finally:
+                    os.close(child)
+                continue
+            if not stat.S_ISREG(s.st_mode) or (s.st_mtime>=cutoff if tmp else not ROTATED.search(name)):
+                continue
+            if s.st_nlink!=1 or s.st_ino in busy_files or (tmp and s.st_uid!=0):
+                protected+=1
+                continue
+            item=os.open(name,os.O_PATH|os.O_NOFOLLOW,dir_fd=fd)
+            try:
+                if (mount_id(item)!=mount or not os.path.samestat(s,os.fstat(item))
+                    or os.stat(name,dir_fd=fd,follow_symlinks=False).st_ctime_ns!=s.st_ctime_ns):
+                    protected+=1
+                    continue
+                if not dry:
+                    os.unlink(name,dir_fd=fd)
+                count+=1
+                size+=s.st_blocks*512
+            finally:
+                os.close(item)
+        except FileNotFoundError:
+            continue
+    return count,size,protected
+
+def logs(tmp=False):
+    base=Path("/var/tmp" if tmp else "/var/log")
+    dev=emmc_device()
+    with contextlib.ExitStack() as stack:
+        fd=os.open("/",DIRFLAGS)
+        stack.callback(os.close,fd)
+        mount=mount_id(fd)
+        for part in base.parts[1:]:
+            fd=os.open(part,DIRFLAGS,dir_fd=fd)
+            stack.callback(os.close,fd)
+            s=os.fstat(fd)
+            if s.st_dev!=dev or mount_id(fd)!=mount:
+                return print(base,"di luar mount eMMC, dipertahankan")
+            if s.st_uid or (s.st_mode & 0o022 and not (tmp and part=="tmp" and s.st_mode & stat.S_ISVTX)):
+                raise PermissionError("izin direktori tidak aman "+str(base))
+        n,b,k=sweep(fd,dev,mount,tmp,opened(dev),time.time()-7*86400)
+        print(f"{n} file, {b/MIB:.2f} MiB, {k} entri dilindungi")
+
+def journal():
+    base=Path("/var/log/journal")
+    if not safe(base) or not base.is_dir():
+        return print("tidak ada di eMMC (termasuk ZRAM)")
+    for folder in base.iterdir():
+        if not re.fullmatch(r"[a-f0-9]{32}(?:\.[a-zA-Z0-9_-]+)?",folder.name):
+            continue
+        if not safe(folder,tree=True) or not folder.is_dir():
+            raise PermissionError("mount atau jalur jurnal tidak aman")
+        if any(p.is_symlink() or p.lstat().st_nlink!=1 for p in folder.iterdir() if not p.is_dir()):
+            raise PermissionError("tautan pada jurnal")
+        args=["journalctl","--directory="+str(folder)]
+        print(run(*args,"--disk-usage"))
+        if not dry:
+            run(*args,"--vacuum-time=3d","--vacuum-size=50M",timeout=60)
+    print("Jurnal eMMC diperiksa")
+
+def docker():
+    if not shutil.which("docker") or not active("docker"):
+        return print("tidak aktif")
+    cli=("docker","--host=unix:///run/docker.sock")
+    info=json.loads(run(*cli,"info","--format","{{json .}}"))
+    data=Path(info["DockerRootDir"])
+    if (not safe(data) or not data.is_dir() or info.get("Driver") not in ("overlay2","vfs","overlay","fuse-overlayfs")
+        or any(not safe(data/p,tree=True) for p in ("buildkit","image","containerd"))
+        or any(not safe(data/p) for p in ("overlay","overlay2","vfs","fuse-overlayfs"))):
+        raise ValueError("penyimpanan Docker tidak terverifikasi di eMMC")
+    if "containerd.snapshotter" in str(info.get("DriverStatus","")) or info.get("Driver")=="overlay":
+        raise ValueError("lokasi snapshot containerd terpisah tidak dapat dipastikan")
+    for m in mountpoints():
+        if data in m.parents and not (m.name=="merged" and m.parent.parent==data/"overlay2"):
+            raise ValueError("mount lain dalam direktori Docker")
+    print("Image dangling dan cache builder lokal yang tidak dipakai")
+    if not dry:
+        for kind in ("image","builder"):
+            step("Docker "+kind,lambda:print(run(*cli,kind,"prune","-f",timeout=180)[-180:]))
+
+def ram():
+    if dry:
+        return print("Rencana sync dan drop_caches=1 (cache halaman seluruh sistem)")
+    os.sync()
+    Path("/proc/sys/vm/drop_caches").write_text("1\n")
+    print("Cache halaman kernel dilepas, tanpa menghapus file")
+
+def local_api():
+    missing={name for name,label in OPERATIONS}
+    try:
+        creds=json.loads(read_private(CREDENTIAL,4096,private=True))
+        header=auth_header(creds["user"],creds["password"])
+        target=endpoint()
+        if api(target,header,"GET","status")!=200:
+            return missing
+    except Exception:
+        return missing
+    for name,label in OPERATIONS:
+        try:
+            if endpoint()!=target:
+                break
+            status=api(target,header,"POST",name)
+            if status==200:
+                missing.remove(name)
+                print("AdGuard",label,"OK (API)")
+            elif status in (401,403):
+                break
+        except Exception:
+            continue
+    return missing
+
+def offline_clear(missing):
+    data=CONFIG.parent/"data"
+    names=[]
+    if "querylog_clear" in missing:
+        names.extend(["querylog.json","querylog.json.1"])
+    if "stats_reset" in missing:
+        names.append("stats.db")
+    if run("systemctl","show","AdGuardHome","-p","ActiveState","--value")!="inactive":
+        raise ValueError("AdGuard belum berhenti")
+    with pinned(data) as (fd,dev,mount):
+        busy_files=opened(dev)
+        for name in names:
+            try:
+                s=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            except FileNotFoundError:
+                print(name,"sudah kosong/tidak ada")
+                continue
+            if s.st_ino in busy_files or not regular(s,dev):
+                raise PermissionError("file AdGuard tidak aman atau sedang terbuka")
+            remove_entry(fd,name,dev,mount)
+            print(name,"dibersihkan secara lokal")
+
+@contextmanager
+def protect_restart():
+    previous=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT,signal.SIGHUP,signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK,previous)
+
+def offline_restart(missing):
+    with protect_restart():
+        try:
+            run("systemctl","stop","AdGuardHome",timeout=45)
+            offline_clear(missing)
+        finally:
+            for attempt in range(2):
+                try:
+                    run("systemctl","start","AdGuardHome",timeout=45)
+                    if active("AdGuardHome"):
+                        break
+                except (OSError,subprocess.SubprocessError):
+                    pass
+                time.sleep(1)
+            else:
+                raise ValueError("AdGuard gagal menyala. Periksa systemctl status AdGuardHome")
+
+def dns_answer(host,port,timeout):
+    family=socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        with socket.socket(family,socket.SOCK_DGRAM) as client:
+            client.settimeout(timeout)
+            client.connect((host,port))
+            ident=os.urandom(2)
+            client.send(ident+bytes.fromhex("01000001000000000000076578616d706c65036f72670000010001"))
+            data=client.recv(4096)
+            return len(data)>=12 and data[:2]==ident and data[2]&128 and not data[3]&15 and int.from_bytes(data[6:8],"big")>0
+    except OSError:
+        return False
+
+def wait_dns(unit,seconds):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        try:
+            lines=run("ss","-Hlunp",timeout=3).splitlines()
+        except (OSError,subprocess.SubprocessError):
+            lines=[]
+        for line in lines:
+            fields=line.split()
+            if len(fields)<5 or not re.search(r'\("'+re.escape(unit)+r'",pid=\d+',line):
+                continue
+            host,_,port=fields[3].rpartition(":")
+            if port not in (("53","5335") if unit=="unbound" else ("53",)):
+                continue
+            host=host.strip("[]")
+            if host in ("*","0.0.0.0","::"):
+                host="::1" if host=="::" else "127.0.0.1"
+            try:
+                ip=ipaddress.ip_address(host)
+            except ValueError:
+                continue
+            if ip.is_multicast or ip.is_link_local or ip.is_unspecified:
+                continue
+            left=deadline-time.monotonic()
+            if left>0 and dns_answer(host,int(port),min(2,left)):
+                print(f"{unit} aktif, DNS OK [{host}]:{port}")
+                return
+        time.sleep(1)
+    raise ValueError(f"{unit} tidak menjawab pada alamat DNS lokal dalam {seconds} detik")
+
+def dns():
+    units=inventory()
+    if "unbound" in units:
+        if dry:
+            print("Rencana restart Unbound dan uji DNS")
+        else:
+            run("systemctl","restart","unbound",timeout=45)
+            wait_dns("unbound",20)
+    if "AdGuardHome" not in units:
+        if CONFIG.exists():
+            raise ValueError("konfigurasi ada, unit AdGuardHome tidak ditemukan")
+        return print("AdGuardHome tidak terpasang")
+    if not active("AdGuardHome"):
+        if dry:
+            return print("Rencana menyalakan AdGuardHome lalu memeriksa lokasi data")
+        run("systemctl","start","AdGuardHome",timeout=45)
+    try:
+        import yaml
+    except ImportError:
+        raise ValueError("AdGuard membutuhkan paket python3-yaml")
+    pid=int(run("systemctl","show","-p","MainPID","--value","AdGuardHome"))
+    verified_storage(pid,yaml.safe_load(read_private(CONFIG,2097152)))
+    if dry:
+        return print("AdGuard: log kueri, statistik dan cache DNS melalui API atau saat layanan berhenti")
+    missing=local_api()
+    if missing & {"querylog_clear","stats_reset"}:
+        print("AdGuard: membersihkan data lokal saat layanan berhenti")
+        offline_restart(missing)
+    else:
+        run("systemctl","restart","AdGuardHome",timeout=45)
+    wait_dns("AdGuardHome",60)
+    print("Cache DNS AdGuard dibersihkan saat proses dimulai ulang")
+
+def scheduled_busy():
+    try:
+        state=run("systemctl","show","ai-full-clean.service","--property=ActiveState","--value")
+        return state in ("active","activating","deactivating","reloading")
+    except subprocess.CalledProcessError:
+        return False
+
+def refresh_all():
+    if active("ai-full-clean.service") or scheduled_busy():
+        print("Pembersihan terjadwal sedang berjalan. Tidak memulai pekerjaan kedua.")
+        return False
+    low_priority()
+    cfg=parse(DEFAULT_CONFIG)
+    if os.path.lexists(REFRESH_CONFIG):
+        try:
+            cfg=config()
+        except (ValueError,OSError):
+            print("Konfigurasi REFRESH tidak valid, memakai bawaan tanpa pemulihan otomatis.")
+            errors.append("Konfigurasi REFRESH")
+    notes,alerts,blocked=refresh_inspect(cfg,dry)
+    print("REFRESH",*notes,sep="\n")
+    for alert in alerts:
+        print("Peringatan REFRESH |",alert)
+    if blocked:
+        print("DeepClean | Hanya pemeriksaan karena status jadwal.")
+    return not blocked
+
+import contextlib
+errors=[]
+dry=True
+def step(label,fn):
+    print("• "+label, end=" | ")
+    try:
+        fn()
+    except Exception as exc:
+        errors.append(label)
+        reason = str(exc) if type(exc) in (ValueError,PermissionError,BlockingIOError) else type(exc).__name__
+        print("DeepClean | Tidak lengkap:",reason)
+
+def cache(path):
+    try:
+        deepclean(path,not dry)
+    except FileNotFoundError as exc:
+        if exc.filename in path.parts:
+            print("tidak ada")
+        else:
+            raise
+
+def main():
+    global dry
+    parser=argparse.ArgumentParser(prog="sudo bash deepclean.sh",description="DeepClean | Pembersihan eMMC STB Armbian",allow_abbrev=False)
+    parser.add_argument("--simulasi","--dry-run",action="store_true",help="Cek tanpa menghapus atau restart")
+    parser.add_argument("--hapus-indeks",action="store_true",help="Kompatibilitas versi lama. Indeks sudah termasuk secara default")
+    args=parser.parse_args()
+    dry=args.simulasi
+    if os.geteuid()!=0:
+        raise SystemExit("DeepClean | Gunakan sudo bash deepclean.sh")
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    emmc_device()
+    print("DeepClean | SIMULASI (tanpa perubahan)" if dry else "DeepClean | PEMBERSIHAN eMMC")
+    if not dry:
+        for name in ("/run/all-ai.lock","/run/all-ai-deepclean.lock"):
+            fd=os.open(name,os.O_CREAT|os.O_NOFOLLOW|os.O_RDWR|os.O_NONBLOCK,0o600)
+            if not regular(os.fstat(fd),os.stat("/run").st_dev):
+                raise PermissionError("Lock tidak aman")
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    start=shutil.disk_usage("/").free
+    if not refresh_all():
+        return 2
+    for path in TARGETS:
+        step("Indeks APT" if path==LISTS else "Cache",lambda:cache(path))
+    step("Jurnal eMMC (3 hari / 50 MiB)",journal)
+    step("Log sistem lama",logs)
+    step("File sementara >7 hari",lambda:logs(True))
+    step("Docker",docker)
+    step("DNS",dns)
+    step("RAM",ram)
+    end=shutil.disk_usage("/").free
+    print(f"DeepClean | Ruang bebas eMMC sebelum {start/MIB:.1f} MiB | sesudah {end/MIB:.1f} MiB")
+    if not dry:
+        print(f"Perubahan bersih {(end-start)/MIB:+.2f} MiB")
+        print("Jalankan sudo apt-get update sebelum instalasi paket berikutnya.")
+    if errors:
+        print("DeepClean | Periksa bagian:",", ".join(errors))
+        return 2
+    print("DeepClean | Selesai.")
+    return 0
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except BlockingIOError:
+        sys.exit("DeepClean | Ada pembersihan lain berjalan.")
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+        sys.exit("DeepClean | Dibatalkan: "+str(exc))
+    except KeyboardInterrupt:
+        sys.exit("DeepClean | Dihentikan pengguna.")'''
 
 bot.infinity_polling()
