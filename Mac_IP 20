@@ -1,6 +1,6 @@
 # Network is managed by Network manager
 auto eth0
-iface eth0 inet dhcp
+iface eth0 inet static
 
 hwaddress ether 00:15:18:01:81:31
 iface lo inet loopback
