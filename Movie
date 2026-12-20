@@ -1,5 +1,8 @@
 #!/bin/bash
 # Movie untuk STB Armbian 24, Nginx ALL-AI, LAN 192.168.18.0/24.
+# Fresh install: bash movie.sh install (terminal interaktif untuk password pertama).
+# Tanpa folder film: login, TV dan Duta tetap dipasang. Tidak membuat folder di eMMC/HDD.
+# Atur FILM_DIR di /etc/layar.conf lalu bash movie.sh scan. DLNA mengikuti ketersediaan media.
 # bash movie.sh  |  bash movie.sh update | bash movie.sh status  |  bash movie.sh scan
 # Web dilindungi login Movie. Gunakan HTTPS untuk akses di luar LAN. DLNA tetap khusus LAN.
 # Memakai satu pengaturan FILM_DIR di /etc/layar.conf. Tidak memindahkan film.
@@ -10,8 +13,10 @@ app=/opt/layar
 cfg=/etc/layar.conf
 web=/etc/nginx/conf.d/layar.conf
 unit=/etc/systemd/system/layar
-movie=/mnt/External/Dokumen/Software/GAMES/STB/Media/Movie
+movie=/mnt/External/Media/Movie
 die(){ echo "Movie: $*" >&2; exit 1; }
+phase="pemeriksaan awal"
+trap 'rc=$?; echo "Movie gagal pada tahap $phase (baris $LINENO, kode $rc)." >&2' ERR
 [[ $EUID == 0 ]] || die 'Jalankan sebagai root'
 health(){
  curl -fsS --max-time 6 http://127.0.0.1:18096/tv.json | python3 -I -c 'import json,sys
@@ -25,7 +30,11 @@ report(){
  echo "Duta: http://$ip:8096/duta"
  echo "TV: http://$ip:8096/tv"
  journalctl -u layar-tv.service -n 3 --no-pager || true
- echo "Web: http://$ip:8096   DLNA: Layar STB"
+ if curl -fsS --max-time 4 "http://127.0.0.1:8096/login" | grep -F 'Masukkan Password' >/dev/null; then
+   echo "Web: http://$ip:8096   DLNA: Layar STB"
+ else
+   echo "PERINGATAN: login port 8096 tidak dapat diakses. Periksa nginx -t dan systemctl status movie-auth." >&2
+ fi
  systemctl is-active --quiet movie-auth.service && echo "Login Movie aktif" || echo "Login Movie belum aktif"
  cat "$app/film.inc"
  python3 -I -c 'import json; d=json.load(open("/run/layar/koleksi.json")); print("Katalog web:",len(d["items"]),"film.",d["message"])'
@@ -217,19 +226,23 @@ PY_MOVIE_ICON
 esac
 exec 9>/run/layar-install.lock
 flock -n 9 || die "Instalasi lain sedang berjalan"
-for tool in getent systemctl curl ss nginx python3 runuser; do command -v "$tool" >/dev/null || die "Belum ada $tool"; done
+for tool in getent systemctl curl ss nginx python3 runuser timeout sha256sum; do command -v "$tool" >/dev/null || die "Belum ada $tool"; done
 id www-data >/dev/null
 nginx -V 2>&1 | grep -- --with-http_auth_request_module >/dev/null || die "Nginx perlu modul http_auth_request"
 nginx -t
 systemctl is-active --quiet nginx || die 'Nginx harus aktif'
 existing=0
+[[ -d /etc/nginx/conf.d ]] || die "Direktori conf.d Nginx tidak tersedia"
 if [[ -e $app || -L $app ]]; then
  [[ -d $app && ! -L $app && $(stat -c %u "$app") == 0 && -z $(find "$app" -maxdepth 0 -perm /022 -print) ]] || die 'Periksa izin /opt/layar'
  [[ -f $app/.layar-v1 || -f $app/.layar-v2 || -f $app/.layar-dlna ]] || die "Instalasi Layar tidak dikenali"
  [[ -f $app/index.html && ! -L $app/index.html ]] && grep -q 'koleksi.json' "$app/index.html" && grep -q '/opt/layar' "$web" || die "Web lama tidak dikenali"
  existing=1
 else
- [[ -z $(ss -H -lnt 'sport = :8096') ]] || die "Port 8096 sudah terpakai"
+ for port in 8096 18096 18097; do
+   taken=$(ss -H -lnt "sport = :$port")
+   [[ -z $taken ]] || die "Port $port sudah terpakai, periksa ss -lntp"
+ done
 fi
 if [[ ! -f $app/.layar-dlna ]]; then
  [[ ! -e $unit-dlna.service && ! -e $app/bridge.py && ! -e /run/layar-dlna.conf ]] || die "Konfigurasi DLNA lain terdeteksi"
@@ -528,7 +541,11 @@ MOVIE_AUTH_END
 auth_pwd=/etc/movie-password.json
 auth_prepare(){
  if [[ ! -e $auth_pwd && ! -L $auth_pwd ]]; then
-   python3 -IB "$stage/auth.py" --password
+   if [[ -t 0 ]]; then
+     python3 -IB "$stage/auth.py" --password
+   else
+     python3 -IB "$stage/auth.py" --password </dev/tty || die "Buka terminal SSH interaktif untuk password Movie."
+   fi
  fi
  [[ -f $auth_pwd && ! -L $auth_pwd && $(stat -c '%u:%a' "$auth_pwd") == 0:600 ]] || die 'Periksa izin /etc/movie-password.json (root, 600)'
  python3 -IB - "$stage/auth.py" "$auth_pwd" <<'PY_AUTH_VALIDATE'
@@ -546,7 +563,13 @@ auth_start(){
  die 'Layanan login Movie belum siap'
 }
 auth_web_check(){
- local path code
+ local path code attempt
+ # Tunggu pekerja baru setelah reload Nginx. Semua pemeriksaan akses tetap wajib.
+ for attempt in {1..15}; do
+   if curl -fsS --max-time 2 http://127.0.0.1:8096/login -o "$stage/login-check.html" 2>/dev/null &&
+      grep -q 'Masukkan Password' "$stage/login-check.html"; then break; fi
+   sleep 1
+ done
  for path in / /tv /duta; do
    code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:8096$path")
    [[ $code == 303 ]] || die "Login belum melindungi $path (HTTP $code)"
@@ -1394,6 +1417,7 @@ RestartSec=10
 WantedBy=multi-user.target
 LAYAR_END
 
+phase="unduh dan verifikasi HLS"
 hash=7c47cd97d7a6e7b98d9623dd8ed9a6d45af4be4085e0c2001cd7175c2b4cfb07
 if [[ -f $app/hls.js ]] && echo "$hash  $app/hls.js" | sha256sum -c --status; then
  cp "$app/hls.js" "$stage/"
@@ -1401,7 +1425,9 @@ else
  curl -fsSL --proto '=https' --retry 2 --max-time 45 https://cdn.jsdelivr.net/npm/hls.js@1.6.13/dist/hls.min.js -o "$stage/hls.js"
 fi
 echo "$hash  $stage/hls.js" | sha256sum -c -
+phase="unduh dan verifikasi Shaka Player"
 stage_shaka "$stage"
+phase="penyiapan aplikasi"
 cat >"$stage/index.html" <<'LAYAR_END'
 <!doctype html>
 <html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0e14"><title>Movie • Private</title>
@@ -1566,7 +1592,7 @@ RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 ExecStartPre=+/usr/bin/python3 -IB /opt/layar/apply.py
 ExecStart=/usr/bin/python3 -IB /opt/layar/scan.py
-ExecStartPost=+/usr/bin/python3 -IB /opt/layar/bridge.py
+ExecStartPost=-+/usr/bin/python3 -IB /opt/layar/bridge.py
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -1603,7 +1629,7 @@ active=Path('/opt/layar/film.inc')
 def parse(data):
     lines=[line.strip() for line in data.splitlines() if line.strip() and not line.lstrip().startswith('#')]
     if len(lines)!=1 or lines[0].partition('=')[0].strip()!='FILM_DIR' or '=' not in lines[0]:
-        raise ValueError('Gunakan satu baris FILM_DIR=/mnt/External/Film')
+        raise ValueError('Gunakan satu baris FILM_DIR=/mnt/External/Media/Movie')
     raw=lines[0].partition('=')[2].strip()
     if raw.startswith('"') and raw.endswith('"'):raw=raw[1:-1]
     raw=raw.rstrip('/')
@@ -1737,7 +1763,12 @@ print(hashlib.sha256(repr(sorted((v['key'],v['mtime']) for v in a)).encode()).he
     os.replace(f.name,cfg)
     command('systemctl','restart',unit,check=True)
     print('Layar STB',iface,ip,folder)
-if __name__=='__main__':sync()
+if __name__=='__main__':
+    try:sync()
+    except Exception:
+        # Do not continue serving an obsolete media path after a failed switch.
+        command('systemctl','stop',unit)
+        raise
 LAYAR_END
 cat >"$stage/duta.html" <<'LAYAR_END'
 <!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Movie • Duta</title>
@@ -2287,7 +2318,9 @@ if [[ ${1:-install} == update ]]; then
  health
  exit 0
 fi
-auth_prepare
+phase="pemeriksaan folder film"
+migrate_movie=0
+default_movie=$movie
 if [[ -s $cfg ]]; then
  movie=$(python3 -I - "$stage/apply.py" "$cfg" <<'PY'
 import sys,runpy,os
@@ -2298,13 +2331,31 @@ print(runpy.run_path(sys.argv[1])['parse'](p.read_text()))
 PY
  )
 fi
+if [[ $movie == /mnt/External/Dokumen/Software/GAMES/STB/Media/Movie ]]; then
+ movie=$default_movie
+ migrate_movie=1
+ echo "Memperbarui lokasi bawaan Movie tanpa memindahkan file."
+fi
 echo "Folder film: $movie"
-timeout 25 runuser -u www-data -- python3 -I - "$movie" <<'PY'
+check_media(){
+ timeout 25 runuser -u www-data -- python3 -IB - "$movie" <<'PY_MEDIA'
 from pathlib import Path
 import os,sys
 p=Path(sys.argv[1])
-if not p.is_dir() or p.resolve()!=p or not os.access(p,5):sys.exit('Folder belum tersedia untuk www-data. Periksa mount atau FILM_DIR dahulu.')
-PY
+if p.resolve()!=p:sys.exit("Symlink tidak diizinkan pada FILM_DIR.")
+if not p.is_dir() or not os.access(p,os.R_OK|os.X_OK):sys.exit(42)
+PY_MEDIA
+}
+if check_media; then
+ echo "Folder film dapat dibaca oleh www-data."
+else
+ rc=$?
+ [[ $rc == 42 ]] || die "Pemeriksaan folder gagal (kode $rc). Periksa FILM_DIR dan mount."
+ echo "PERINGATAN: folder belum tersedia atau tidak terbaca. Web tetap dipasang. Katalog dan DLNA menunggu folder." >&2
+fi
+phase="password Movie"
+auth_prepare
+phase="instalasi paket MiniDLNA"
 if [[ ! -x /usr/sbin/minidlnad ]]; then
  (( $(df -Pm / | awk 'END{print $4}') > 768 )) || die "Ruang eMMC kurang untuk instalasi"
  if ! apt-cache show minidlna >/dev/null 2>&1; then
@@ -2321,6 +2372,7 @@ if [[ ! -x /usr/sbin/minidlnad ]]; then
 fi
 id minidlna >/dev/null || die 'Akun paket minidlna belum ada'
 [[ -x /usr/sbin/minidlnad ]] || die 'Paket MiniDLNA belum tersedia'
+phase="pencadangan konfigurasi"
 bak=$(mktemp -d /root/layar-dlna-backup.XXXXXXXX)
 echo "Cadangan: $bak"
 for f in "${all[@]}"; do if [[ -e $f ]]; then cp -a --parents "$f" "$bak/"; fi; done
@@ -2347,16 +2399,30 @@ rollback(){
  finish
 }
 trap rollback EXIT
+phase="pemasangan file Movie"
 systemctl stop movie-search.socket movie-search.service movie-duta.timer movie-duta.service layar-tv.service layar.path layar.timer layar.service layar-dlna.service 2>/dev/null || true
 mkdir -p "$app"
 for f in "${files[@]}"; do install -m 0644 "$stage/${f##*/}" "$f"; done
+if (( migrate_movie )); then
+ python3 -IB - "$cfg" "$movie" <<'PY_MIGRATE'
+from pathlib import Path
+import sys,re
+p=Path(sys.argv[1])
+data,n=re.subn(r'(?m)^[ \t]*FILM_DIR[ \t]*=[^\n]*$', 'FILM_DIR='+sys.argv[2],p.read_text())
+if n!=1:sys.exit('Periksa FILM_DIR di /etc/layar.conf')
+p.write_text(data)
+PY_MIGRATE
+fi
 if [[ ! -s $cfg ]]; then printf '# Folder film untuk Layar dan DLNA\nFILM_DIR=%s\n' "$movie" >"$cfg"; fi
+phase="validasi konfigurasi Nginx"
 python3 -IB "$app/apply.py" --initial
 nginx -t
 systemctl daemon-reload
+phase="login dan proteksi web port 8096"
 auth_start
 systemctl reload nginx
 auth_web_check
+phase="layanan TV dan Duta"
 systemctl enable --now layar.path layar.timer layar-tv.service movie-duta.timer movie-search.socket
 curl -fsS --retry 3 --retry-all-errors --max-time 8 http://127.0.0.1:18097/duta-search | grep -q '"ready": true'
 systemctl start --no-block movie-duta.service
@@ -2366,17 +2432,28 @@ for i in {1..12}; do
 done
 curl -fsS http://127.0.0.1:18096/tv.json >/dev/null || die 'Periksa port 18096 dan journalctl -u layar-tv'
 grep -q "Movie • TV" "$app/tv.html"
+phase="katalog film"
+# DLNA tidak boleh membatalkan web yang sudah lulus seluruh tes autentikasi.
 systemctl restart layar.service
-ok=0
-for i in {1..20}; do
- if systemctl is-active --quiet layar-dlna.service &&
- cat /run/layar/koleksi.json | python3 -I -c 'import json,sys;assert isinstance(json.load(sys.stdin)["items"],list)' &&
- curl -fsS --max-time 3 "http://$ip:8200/rootDesc.xml" | grep -F 'Layar STB' >/dev/null; then ok=1;break;fi
- sleep 1
-done
-[[ $ok == 1 ]] || die 'Tes katalog atau identitas DLNA gagal'
+python3 -IB -c 'import json,sys; d=json.load(open("/run/layar/koleksi.json")); sys.exit(0 if isinstance(d.get("items"),list) else 1)'
 touch "$app/.layar-dlna"
 trap finish EXIT
+echo "Movie siap: http://$ip:8096/ (login terverifikasi)"
+phase="pemeriksaan DLNA"
+if check_media; then
+ ok=0
+ for i in {1..20}; do
+   if systemctl is-active --quiet layar-dlna.service &&
+      curl -fsS --max-time 3 "http://$ip:8200/rootDesc.xml" | grep -F 'Layar STB' >/dev/null; then ok=1;break;fi
+   sleep 1
+ done
+ if (( !ok )); then
+   echo "PERINGATAN: DLNA 8200 belum terverifikasi. Periksa journalctl -u layar-dlna -u layar -n 30. Web 8096 tetap aktif." >&2
+ fi
+else
+ echo "DLNA menunggu folder. Atur FILM_DIR di /etc/layar.conf, lalu jalankan bash movie.sh scan."
+fi
+phase="laporan akhir"
 for i in {1..45}; do
  if curl -fsS --max-time 2 http://127.0.0.1:18096/tv.json | python3 -I -c 'import sys,json;d=json.load(sys.stdin);a=d["items"];print(len(a),"saluran,",sum(len(x["urls"])>1 for x in a),"dengan cadangan") if a else sys.exit(1)';then break;fi
  sleep 1
