@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# NAS Armbian. Jalankan dengan bash nas-network.sh atau bash nas-network.sh --check
+set -Eeuo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+dev=eth0
+profile='Wired connection 1'
+mac=74:51:BA:0F:2E:E1
+addr=192.168.18.2/24
+gw=192.168.18.1
+dns=8.8.8.8
+log=/var/log/nas-network.log
+self=$(realpath -- "$0")
+fail(){ echo "GAGAL | $*" >&2; exit 1; }
+if (( EUID != 0 )); then exec sudo /bin/bash "$self" "$@"; fi
+case "${1:-}" in
+  --check|--disk|--worker) ;;
+  '')
+    # Proses tetap berjalan di systemd bila sesi SSH terputus.
+    echo "Jika SSH terputus, sambungkan lagi ke 192.168.18.2 lalu jalankan cat $log"
+    rc=0
+    systemd-run --quiet --wait --collect --unit=nas-network-apply /bin/bash "$self" --worker || rc=$?
+    if [[ -r $log ]]; then cat "$log"; fi
+    exit "$rc" ;;
+  *) fail "Gunakan bash nas-network.sh [--check|--disk]" ;;
+esac
+if [[ $1 == --worker ]]; then
+  umask 077
+  exec 9>/run/nas-network.lock
+  flock -n 9 || fail "Proses lain masih berjalan"
+  exec >"$log" 2>&1
+fi
+echo "NAS | $(date '+%F %T %Z') | $dev"
+check_disk(){
+  echo '=== HDD USB | Pemeriksaan sebelum ALL (new) ==='
+  if ! command -v python3 >/dev/null; then
+    lsblk -o NAME,TRAN,SIZE,MODEL,FSTYPE,UUID,MOUNTPOINTS || true
+    echo 'PERIKSA | Python 3 diperlukan untuk menilai kesiapan UUID.'
+    return 3
+  fi
+  python3 -I -B - <<'PYDISK'
+import collections,json,re,subprocess,sys
+from pathlib import Path
+def read(path):
+    p=Path(path)
+    return p.read_text() if p.exists() else ''
+def scan():
+    cols='NAME,TYPE,TRAN,MODEL,SIZE,UUID,FSTYPE,FSVER,MOUNTPOINTS,LABEL,PARTLABEL,RO'
+    roots=json.loads(subprocess.check_output(['lsblk','-Jp','-o',cols],timeout=12))['blockdevices']
+    target='/mnt/External'
+    keys='5E5E85795E854AAB EAFE72BDFE72819D 1E4C64934C64678B 104A4F424A4F23B6 6CFC6F3FFC6F02A6 DA4F-2BD3 CEC6AE70C6AE590B 78EC-E70F E8E3E5A9-0B26-4473-9B70-98F94EFCDD36'.split()
+    for line in read('/etc/all-ai/drives.conf').splitlines():
+        key=line.partition('#')[0].strip().upper()
+        if key: keys.append(key[5:] if key.startswith('UUID=') else key)
+    rows=[l.partition('#')[0].split() for l in read('/etc/fstab').splitlines()]
+    rows=[r for r in rows if len(r)>=2]
+    used={r[0].upper() for r in rows}
+    counts=collections.Counter()
+    usb=[]
+    mounts=[]
+    def walk(n,external=False):
+        external=external or n.get('tran')=='usb'
+        uid=(n.get('uuid') or '').upper()
+        if uid: counts[uid]+=1
+        points=list(filter(None,n.get('mountpoints') or []))
+        if target in points: mounts.append(n['name'])
+        if external and n['type'] in ('disk','part'):
+            usb.append((n,uid,points))
+        for c in n.get('children',[]): walk(c,external)
+    for n in roots: walk(n)
+    if not usb:
+        print('BELUM TERDETEKSI | Tidak ada disk USB. Periksa kabel dan daya HDD.')
+        return 3
+    ready=[];active=[];ask=[]
+    for n,uid,points in usb:
+        path=n['name'];fs=n.get('fstype') or ''
+        if n['type']=='disk':
+            print('TERDETEKSI |',path,(n.get('model') or '').strip(),n['size'])
+            if n.get('children') and not uid: continue
+        print(path,n['size'],fs or 'format tidak terbaca','UUID='+ (uid or '-'))
+        print('Mount:',', '.join(points) or 'belum ter-mount')
+        if not re.fullmatch(r'/dev/sd[a-z]+[0-9]*',path) or (n.get('label') or '').lower() in ('armbi_efi','armbi_root','boot_emmc','rootfs_emmc') or (n.get('partlabel') or '').lower() in ('efi','rootfs'):
+            print('LEWATI | Perangkat sistem atau jalur tidak didukung.')
+        elif not re.fullmatch('[A-F0-9][A-F0-9-]{3,63}',uid): print('PERIKSA | UUID tidak terbaca atau tidak valid.')
+        elif counts[uid]!=1: print('PERIKSA | UUID ganda.')
+        elif fs not in 'ext2 ext3 ext4 xfs btrfs exfat ntfs vfat'.split() or (fs=='vfat' and (n.get('fsver') or '').upper()!='FAT32'): print('PERIKSA | Format tidak didukung ALL (new).')
+        elif n.get('ro'): print('PERIKSA | Perangkat hanya bisa dibaca.')
+        elif points:
+            if target in points and uid in keys: active.append(path)
+            else: print('PERIKSA | Sudah ter-mount di lokasi lain atau UUID belum terdaftar.')
+        elif mounts or any(r[1].rstrip('/')==target for r in rows) or path.upper() in used or 'UUID='+uid in used:
+            print('PERIKSA | Target atau perangkat sudah digunakan. Tinjau mount dan fstab.')
+        elif uid in keys:
+            ready.append(path);print('SIAP DIPROSES | UUID terdaftar untuk ALL (new).')
+        elif n['type']=='part':
+            ask.append(path);print('PERLU KONFIRMASI | Pilih y saat ALL (new) menawarkan UUID ini jika benar HDD NAS.')
+        else: print('PERIKSA | UUID disk tanpa partisi belum terdaftar.')
+    if active: print('AKTIF |',*active,'di',target)
+    elif ready: print('Kandidat mount otomatis:',*ready,'ke',target)
+    elif not ask: print('Belum ada kandidat mount otomatis yang sesuai.')
+    if len(ready)+len(ask)>1: print('Beberapa kandidat. Pastikan HDD tujuan benar. Hanya satu yang dipasang di',target)
+    return 0 if active or ready else 3
+try: sys.exit(scan())
+except Exception as exc:
+    print('Pemeriksaan HDD gagal:',exc)
+    sys.exit(3)
+PYDISK
+}
+disk_result=0
+check_disk || disk_result=3
+if [[ $1 == --disk ]]; then exit "$disk_result"; fi
+for tool in ip nmcli; do command -v "$tool" >/dev/null || fail "$tool belum tersedia"; done
+getdev(){ nmcli -e no -g "$1" device show "$dev"; }
+read_live(){
+  current_mac=$(cat "/sys/class/net/$dev/address") || return 1
+  current_mac=${current_mac^^}
+  current_ip=$(ip -o -4 addr show dev "$dev" scope global | awk '{print $4}') || return 1
+  current_gw=$(getdev IP4.GATEWAY) || return 1
+  current_dns=$(getdev IP4.DNS) || return 1
+  active=$(getdev GENERAL.CONNECTION) || return 1
+}
+show(){
+  printf 'Profil   %s\nMAC      %s\nIPv4     %s\nGateway  %s\nDNS IPv4 %s\n' "$active" "$current_mac" "$current_ip" "$current_gw" "$current_dns"
+}
+matches(){
+  [[ $active == "$profile" && $current_mac == "$mac" && $current_ip == "$addr" && $current_gw == "$gw" && $current_dns == "$dns" ]] &&
+  ip -4 route show default dev "$dev" | awk -v g="$gw" '$1=="default" && $2=="via" && $3==g {ok=1} END{exit !ok}'
+}
+report(){
+  local label=$1 before=$2 now=$3 goal=$4 state
+  if [[ $now != "$goal" ]]; then state="BELUM SESUAI"
+  elif [[ $before == "$now" ]]; then state="SUDAH SESUAI"
+  else state="BERUBAH, SESUAI"; fi
+  printf '%-8s %s -> %s [%s]\n' "$label" "$before" "$now" "$state"
+}
+probe(){
+  echo 'Uji koneksi ke raw.githubusercontent.com'
+  if ! timeout 18 ping -4 -c 3 -W 3 raw.githubusercontent.com; then
+    echo "PERINGATAN | Ping gagal atau tidak tersedia. Periksa DNS, internet atau pembatasan ICMP."
+    return 2
+  fi
+}
+read_live || fail "Tidak bisa membaca jaringan eth0"
+echo "Kondisi awal"
+show
+if [[ $1 == --check ]]; then
+  result=0
+  if matches; then echo "OK | Profil, MAC, IPv4, gateway dan DNS aktif sesuai."
+  else echo "BELUM SESUAI | Target $profile, $mac, $addr, $gw, $dns"; result=1; fi
+  probe || { if (( result == 0 )); then result=2; fi; }
+  if (( result == 0 )); then result=$disk_result; fi
+  exit "$result"
+fi
+[[ $active == "$profile" ]] || fail "Profil aktif berbeda, konfigurasi tidak diubah."
+uuid=$(getdev GENERAL.CON-UUID)
+[[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] || fail "UUID profil tidak valid"
+old_mac=$current_mac
+old_ip=$current_ip
+old_gw=$current_gw
+old_dns=$current_dns
+if [[ $old_ip != "$addr" && $'\n'$old_ip$'\n' != *$'\n'192.168.18.2/* ]]; then
+  command -v arping >/dev/null || fail "Pasang iputils-arping untuk memeriksa konflik IP dahulu."
+  arping -D -I "$dev" -c 3 -w 5 192.168.18.2 || fail "Alamat dipakai atau pemeriksaan ARP gagal."
+fi
+fields=(802-3-ethernet.cloned-mac-address ipv4.method ipv4.addresses ipv4.gateway ipv4.dns ipv4.ignore-auto-dns)
+values=("$mac" manual "$addr" "$gw" "$dns" yes)
+before=()
+target=()
+different=0
+for i in "${!fields[@]}"; do
+  key=${fields[i]}
+  value=$(nmcli -e no -g "$key" connection show uuid "$uuid") || fail "Tidak bisa membaca $key"
+  value=${value//$'\n'/,}
+  before+=("$key" "$value")
+  target+=("$key" "${values[i]}")
+  if [[ ${value^^} != "${values[i]^^}" ]]; then different=1; fi
+done
+restore(){
+  trap - ERR
+  echo "GAGAL | Mencoba mengembalikan profil sebelumnya."
+  if nmcli connection modify uuid "$uuid" "${before[@]}" &&
+     nmcli --wait 35 connection up uuid "$uuid" ifname "$dev"; then
+    echo "Profil sebelumnya diaktifkan kembali."
+  else echo "Pemulihan gagal. Periksa konsol lokal NAS."; fi
+  if read_live; then show; fi
+  exit 1
+}
+if (( different )) || ! matches; then
+  nmcli connection modify uuid "$uuid" "${target[@]}" || fail "Gagal menyimpan profil"
+  trap restore ERR
+  if (( different )) || ! matches; then
+    # Aktivasi ulang langsung, agar eth0 tidak ditinggalkan dalam keadaan down.
+    nmcli --wait 40 connection up uuid "$uuid" ifname "$dev"
+  fi
+  for ((i=0;i<15;i++)); do
+    if read_live && matches; then break; fi
+    sleep 1
+  done
+else
+  echo "Konfigurasi sudah sesuai. Koneksi tidak diputus."
+fi
+echo "Hasil verifikasi"
+report MAC "$old_mac" "$current_mac" "$mac"
+report IPv4 "$old_ip" "$current_ip" "$addr"
+report Gateway "$old_gw" "$current_gw" "$gw"
+report DNS "$old_dns" "$current_dns" "$dns"
+if ! matches; then restore; fi
+trap - ERR
+echo "OK | Profil NAS tersimpan dan jaringan aktif sesuai."
+probe || exit 2
+exit "$disk_result"
