@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# HG680P / Armbian / ALL 1. Hanya partisi NTFS Seagate yang ditentukan.
+# --check (default): periksa saja. --repair: ntfsfix -d dan pulihkan mount.
+# --mount: pasang kembali tanpa ntfsfix. Argumen kedua opsional: lokasi ALL 1.
+set -Eeuo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+UUID_HDD=EAFE72BDFE72819D
+TARGET=/mnt/External
+UNIT=ai-drives@boot.service
+MODE=${1:---check}
+INSTALLER=${2:-/tmp/all1.sh}
+stop(){ echo "Berhenti: $*" >&2; exit 1; }
+case "$MODE" in --check|--repair|--mount) ;; *) stop "Gunakan --check, --repair atau --mount [lokasi ALL 1]";; esac
+(( $# <= 2 )) || stop "Terlalu banyak argumen"
+(( EUID == 0 )) || stop "Jalankan sebagai root"
+exec 9>/run/repair-seagate.lock
+flock -n 9 || stop "Perbaikan lain sedang berjalan"
+for tool in blkid lsblk findmnt systemctl realpath; do
+ command -v "$tool" >/dev/null || stop "Perintah $tool tidak tersedia"
+done
+dev=$(blkid -c /dev/null -U "$UUID_HDD") || stop "Seagate UUID $UUID_HDD belum terdeteksi. Cek lsblk -f"
+dev=$(realpath -e "$dev")
+verify(){
+ [[ -b $dev && $(lsblk -dnro TYPE "$dev") == part ]] || stop "Bukan partisi: $dev"
+ [[ $(blkid -p -s UUID -o value "$dev") == "$UUID_HDD" ]] || stop "UUID berbeda"
+ [[ $(blkid -p -s TYPE -o value "$dev") == ntfs ]] || stop "Filesystem bukan NTFS"
+ [[ $(realpath -m "$TARGET") == "$TARGET" ]] || stop "Periksa symlink $TARGET"
+}
+report(){
+ local source opts
+ source=$(findmnt -nro SOURCE -M "$TARGET") || stop "$TARGET belum terpasang"
+ [[ $(realpath -e "$source") == "$dev" ]] || stop "$TARGET digunakan perangkat lain"
+ opts=$(findmnt -nro OPTIONS -M "$TARGET")
+ findmnt -M "$TARGET" -o TARGET,SOURCE,FSTYPE,OPTIONS
+ df -h "$TARGET"
+ [[ ,$opts, == *,rw,* ]] || stop "Mount hanya baca. Jangan paksa tulis"
+ echo "Seagate terpasang dalam mode baca/tulis."
+}
+guard(){
+ verify
+ if findmnt -rn -M "$TARGET" >/dev/null; then
+  report
+  echo "Sudah terpasang. ntfsfix tidak dijalankan."
+  exit 0
+ fi
+ local points
+ points=$(lsblk -dnro MOUNTPOINTS "$dev") || stop "Tidak dapat memeriksa mount"
+ if [[ -n ${points//[[:space:]]/} ]] || findmnt -rn -S "$dev" >/dev/null; then
+  stop "$dev terpasang di lokasi lain. Tidak di-unmount otomatis."
+ fi
+}
+guard
+echo "Seagate $dev | UUID $UUID_HDD | NTFS | belum terpasang"
+if [[ $MODE == --check ]]; then
+ command -v ntfsfix >/dev/null || stop "ntfsfix belum ada. Pasang paket ntfs-3g"
+ echo "Pemeriksaan NTFS tanpa menulis..."
+ ntfsfix -n "$dev"
+ exit
+fi
+systemctl daemon-reload
+load=$(systemctl show -p LoadState --value "$UNIT") || [[ $load == not-found ]] || stop "Gagal memeriksa unit systemd"
+case "$load" in
+ loaded) ;;
+ not-found)
+  [[ -f $INSTALLER && ! -L $INSTALLER ]] || stop "Unit belum ada. Berikan path installer ALL 1 lokal sebagai argumen kedua."
+  [[ $(stat -c %u "$INSTALLER") == 0 && $(stat -c %h "$INSTALLER") == 1 ]] || stop "Periksa pemilik installer ALL 1"
+  perm=$(stat -c %a "$INSTALLER")
+  (( (8#$perm & 022) == 0 )) || stop "Installer dapat ditulis pengguna lain"
+  grep -q '^# ALL 1 |' "$INSTALLER" && grep -q 'ai-drives@boot.service' "$INSTALLER" || stop "Installer ALL 1 tidak dikenali"
+  bash -n "$INSTALLER" || stop "Installer tidak lengkap"
+  ;;
+ *) stop "Status $UNIT: $load";;
+esac
+if [[ $MODE == --repair ]]; then
+ command -v ntfsfix >/dev/null || stop "Pasang paket ntfs-3g dahulu"
+ guard
+ echo "Memperbaiki metadata NTFS dan membersihkan dirty flag pada $dev..."
+ ntfsfix -d "$dev" || stop "ntfsfix gagal. Jangan paksa mount atau format."
+fi
+guard
+if [[ $load == not-found ]]; then
+ echo "Memasang kembali modul drive dari $INSTALLER..."
+ bash "$INSTALLER" --install drive 9>&- || stop "Instalasi drive gagal. Periksa keluaran ALL 1."
+else
+ echo "Menjalankan ulang $UNIT..."
+ if ! systemctl restart "$UNIT"; then
+  journalctl -u "$UNIT" -n 15 --no-pager || true
+  stop "Mount gagal. Jangan ulangi ntfsfix tanpa memeriksa log."
+ fi
+fi
+verify
+report
+echo "Selesai. Tidak ada modul aplikasi lain yang dipasang oleh skrip ini."
