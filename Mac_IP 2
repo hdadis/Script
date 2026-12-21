@@ -5,3 +5,9 @@ iface eth0 inet static
 
 hwaddress ether 74:51:BA:0F:2E:E1
 iface lo inet loopback
+
+
+
+
+nmcli connection modify "Wired connection 1" \
+802-3-ethernet.cloned-mac-address 74:51:BA:0F:2E:E1
