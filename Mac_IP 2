@@ -1,13 +1,39 @@
-# nano /etc/network/interfaces
+#!/bin/bash
+set -e
+
+# Konfigurasi network interfaces
+cat > /etc/network/interfaces <<'EOF'
 # Network is managed by Network manager
 auto eth0
 iface eth0 inet static
 
 hwaddress ether 74:51:BA:0F:2E:E1
 iface lo inet loopback
+EOF
 
-# Lokasi Mac 
-# nano "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
-
+# Ganti MAC Address permanen
 nmcli connection modify "Wired connection 1" \
-802-3-ethernet.cloned-mac-address 74:51:BA:0F:2E:E1
+  802-3-ethernet.cloned-mac-address 74:51:BA:0F:2E:E1
+
+# Konfigurasi IP statis, Gateway dan DNS
+nmcli connection modify "Wired connection 1" \
+  ipv4.method manual \
+  ipv4.addresses 192.168.18.2/24 \
+  ipv4.gateway 192.168.18.1 \
+  ipv4.dns "8.8.8.8" \
+  ipv4.ignore-auto-dns yes
+
+echo "=================================="
+echo "MAC     : 74:51:BA:0F:2E:E1"
+echo "IP      : 192.168.18.2/24"
+echo "Gateway : 192.168.18.1"
+echo "DNS     : 8.8.8.8"
+echo "=================================="
+
+# Apply konfigurasi jaringan
+echo "Menerapkan konfigurasi jaringan..."
+
+systemd-run --collect /bin/bash -c '
+nmcli connection down "Wired connection 1" &&
+nmcli connection up "Wired connection 1"
+'
