@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# patch-drive-1.sh: HDD /mnt/External kembali di-mount lewat fstab (seperti script Drive)
+# sudo bash patch-drive-1.sh [UUID]
+set -euo pipefail
+FSTAB=${FSTAB:-/etc/fstab}
+RULE=${RULE:-/etc/udev/rules.d/90-all-ai-drives.rules}
+T=/mnt/External
+[[ $EUID == 0 ]] || { echo 'Jalankan dengan sudo'; exit 1; }
+uuid=${1:-}
+if [[ -z $uuid ]]; then
+    src=$(findmnt -nro SOURCE -M "$T" || true)
+    if [[ $src == /dev/sd* ]]; then
+        uuid=$(blkid -s UUID -o value "$src")
+    else
+        mapfile -t list < <(lsblk -rpno NAME,TYPE | awk '$2=="part" && $1 ~ /\/dev\/sd/ {print $1}')
+        ada=()
+        for d in "${list[@]}"; do
+            case $(blkid -s TYPE -o value "$d" || true) in
+                ntfs|exfat|ext4) [[ $(blkid -s LABEL -o value "$d" || true) == EFI ]] || ada+=("$d") ;;
+            esac
+        done
+        if (( ${#ada[@]} != 1 )); then
+            echo 'Partisi tidak pasti. Pilih UUID HDD Anda, lalu: sudo bash patch-drive-1.sh UUID'
+            lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID
+            exit 1
+        fi
+        uuid=$(blkid -s UUID -o value "${ada[0]}")
+    fi
+fi
+dev=$(blkid -U "$uuid") || { echo "UUID $uuid tidak ditemukan"; exit 1; }
+fs=$(blkid -s TYPE -o value "$dev")
+opts=defaults,nofail,noatime,x-systemd.device-timeout=30s
+case $fs in
+    ntfs) fs=ntfs-3g; command -v ntfs-3g >/dev/null || apt-get install -y ntfs-3g ;;
+    exfat|ext4) ;;
+    *) echo "Filesystem $fs tidak ditangani"; exit 1 ;;
+esac
+cp -p "$FSTAB" "$FSTAB.bak-$(date +%s)"
+awk -v t="$T" -v u="UUID=$uuid" '/^[[:space:]]*#/ || ($2!=t && $1!=u)' "$FSTAB" >"$FSTAB.new"
+echo "UUID=$uuid $T $fs $opts 0 0" >>"$FSTAB.new"
+cat "$FSTAB.new" >"$FSTAB"; rm -f "$FSTAB.new"
+# Matikan automount ALL 1 supaya tidak berebut dengan fstab.
+systemctl disable ai-drives@boot.service 2>/dev/null || true
+[[ -f $RULE ]] && mv "$RULE" "$RULE.off"
+udevadm control --reload-rules
+systemctl daemon-reload
+mkdir -p "$T"
+if ! mountpoint -q "$T"; then
+    mount "$T" || { echo "Mount gagal. Lihat: dmesg | tail -20"; exit 1; }
+fi
+findmnt "$T"
+echo 'Selesai. Uji dengan: sudo reboot, lalu findmnt /mnt/External'
